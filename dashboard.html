@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Basira-Net | بصيرة Mission Control</title>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>
     :root {
       --bg: #0b0f17;
@@ -189,8 +188,11 @@
       border-left: 3px solid var(--warn);
       border-radius: 6px;
       font-size: 0.95rem;
-      direction: rtl;
-      text-align: right;
+    }
+    .alert-box.scene {
+      border-left-color: var(--accent);
+      font-size: 0.85rem;
+      color: var(--muted);
     }
   </style>
 </head>
@@ -216,7 +218,7 @@
   </header>
 
   <main>
-    <section class="card bg-slate-900/70 backdrop-blur-md border border-white/10 rounded-xl">
+    <section class="card">
       <div class="card-head">
         <span>Live Feed Viewport</span>
         <span id="modeBadge">MODE: CAMERA</span>
@@ -227,7 +229,7 @@
     </section>
 
     <section class="right-col">
-      <div class="card bg-slate-900/70 backdrop-blur-md border border-white/10 rounded-xl" style="flex: 1;">
+      <div class="card" style="flex: 1;">
         <div class="card-head">
           <span>Polar Spatial Radar (-35&deg; to +35&deg;)</span>
           <span id="trackCountHead">0 Tracks</span>
@@ -237,23 +239,23 @@
         </div>
       </div>
 
-      <div class="card bg-slate-900/70 backdrop-blur-md border border-white/10 rounded-xl">
+      <div class="card">
         <div class="card-head">
           <span>Telemetry &amp; Guidance</span>
-          <span id="pathStatus" class="path-pill font-mono tabular-nums">PATH CLEAR</span>
+          <span id="pathStatus" class="path-pill">PATH CLEAR</span>
         </div>
         <div class="metrics-grid">
-          <div class="metric-box bg-slate-950/70 border border-white/10 rounded-lg">
+          <div class="metric-box">
             <div class="metric-label">Inference</div>
-            <div class="metric-val font-mono tabular-nums" id="mInf">0.0 ms</div>
+            <div class="metric-val" id="mInf">0.0 ms</div>
           </div>
-          <div class="metric-box bg-slate-950/70 border border-white/10 rounded-lg">
+          <div class="metric-box">
             <div class="metric-label">Proc FPS</div>
-            <div class="metric-val font-mono tabular-nums" id="mFps">0.0</div>
+            <div class="metric-val" id="mFps">0.0</div>
           </div>
-          <div class="metric-box bg-slate-950/70 border border-white/10 rounded-lg">
+          <div class="metric-box">
             <div class="metric-label">Tracked</div>
-            <div class="metric-val font-mono tabular-nums" id="mTracks">0</div>
+            <div class="metric-val" id="mTracks">0</div>
           </div>
         </div>
         <div class="sector-bar">
@@ -261,14 +263,16 @@
           <div class="sector-chip"><span>CENTER</span><strong id="secCenter">0</strong></div>
           <div class="sector-chip"><span>RIGHT</span><strong id="secRight">0</strong></div>
         </div>
-        <div class="alert-box" id="alertBox" style="direction:ltr;text-align:left;">Connecting...</div>
-        <div class="alert-box" id="sceneBox" style="direction:ltr;text-align:left;border-left-color:var(--accent);font-size:0.85rem;color:var(--muted);">Path clear. No objects detected.</div>
+        <div class="alert-box" id="alertBox">Connecting...</div>
+        <div class="alert-box scene" id="sceneBox">Path clear. No objects detected.</div>
         <div class="log-list" id="alertLog"></div>
       </div>
     </section>
   </main>
 
   <script>
+    // Must match SECTOR_EDGE_DEG in sectors.py.
+    const SECTOR_EDGE_DEG = 12;
     let ws;
     let audioEnabled = true;
     let lastLoggedAlert = "";
@@ -328,9 +332,15 @@
           const ts = new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
           alertHistory.unshift(`[${ts}] ${data.latest_alert}`);
           if (alertHistory.length > 3) alertHistory.pop();
-          document.getElementById("alertLog").innerHTML = alertHistory
-            .map((item) => `<div class="log-item">${item}</div>`)
-            .join("");
+          // Built with textContent, never innerHTML: alerts carry names from
+          // roles.json and must not be able to inject HTML into the page.
+          const logEl = document.getElementById("alertLog");
+          logEl.replaceChildren(...alertHistory.map((item) => {
+            const div = document.createElement("div");
+            div.className = "log-item";
+            div.textContent = item;
+            return div;
+          }));
         }
       }
       const pathEl = document.getElementById("pathStatus");
@@ -366,9 +376,18 @@
 
       drawRadar(data.detections || []);
       const dets = data.detections || [];
-      document.getElementById("secLeft").textContent = dets.filter(d => d.angle_deg < -12).length;
-      document.getElementById("secCenter").textContent = dets.filter(d => d.angle_deg >= -12 && d.angle_deg <= 12).length;
-      document.getElementById("secRight").textContent = dets.filter(d => d.angle_deg > 12).length;
+      document.getElementById("secLeft").textContent = dets.filter(d => d.angle_deg < -SECTOR_EDGE_DEG).length;
+      document.getElementById("secCenter").textContent = dets.filter(d => Math.abs(d.angle_deg) <= SECTOR_EDGE_DEG).length;
+      document.getElementById("secRight").textContent = dets.filter(d => d.angle_deg > SECTOR_EDGE_DEG).length;
+    }
+
+    // One colour rule for both the radar dots and the legend:
+    // red = approaching or close ahead, orange = very close at the side, green = other.
+    function blipColor(d) {
+      const approaching = d.velocity_mps < -0.25;
+      const inCenter = Math.abs(d.angle_deg) <= SECTOR_EDGE_DEG;
+      if (approaching || (inCenter && d.distance_m <= 2.5)) return "#ff4d6d";
+      return d.distance_m < 1.0 ? "#ff9f43" : "#00e5a8";
     }
 
     function drawRadar(detections) {
@@ -398,8 +417,8 @@
       // FOV & sector guide rays (-35, -12, +12, +35 deg)
       [
         { deg: -35, col: "#2b3b54" },
-        { deg: -12, col: "rgba(0, 229, 168, 0.28)" },
-        { deg: 12, col: "rgba(0, 229, 168, 0.28)" },
+        { deg: -SECTOR_EDGE_DEG, col: "rgba(0, 229, 168, 0.28)" },
+        { deg: SECTOR_EDGE_DEG, col: "rgba(0, 229, 168, 0.28)" },
         { deg: 35, col: "#2b3b54" },
       ].forEach(({ deg, col }) => {
         const rad = ((deg - 90) * Math.PI) / 180;
@@ -440,10 +459,7 @@
         const x = cx + Math.cos(rad) * r;
         const y = cy + Math.sin(rad) * r;
         const approaching = d.velocity_mps < -0.25;
-        const inCenter = Math.abs(d.angle_deg) <= 12;
-        const color = (approaching || (inCenter && d.distance_m <= 2.5))
-          ? "#ff4d6d"
-          : (d.distance_m < 1.0 ? "#ff9f43" : "#00e5a8");
+        const color = blipColor(d);
 
         if (idx === 0) {
           ctx.beginPath();
@@ -471,8 +487,7 @@
       const maxLegend = 5;
       sorted.slice(0, maxLegend).forEach((d, idx) => {
         const ly = 14 + idx * 20;
-        const approaching = d.velocity_mps < -0.25;
-        const color = approaching ? "#ff4d6d" : (d.distance_m < 1.0 ? "#ff9f43" : "#00e5a8");
+        const color = blipColor(d);
         const who = (d.person_name && d.person_name !== "Unknown")
           ? `${d.person_role ? d.person_role + " " : ""}${d.person_name}`
           : d.label;

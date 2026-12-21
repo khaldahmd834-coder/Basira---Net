@@ -11,11 +11,23 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 import logging
 import math
+from pathlib import Path
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+from sectors import classify_sector
+
+BASE_DIR = Path(__file__).resolve().parent
+# Kept next to the code (not in the current working directory) so the model
+# is downloaded once and found again wherever the app is started from.
+DEFAULT_YOLO_PATH = str(BASE_DIR / "yolov8n.pt")
+
+# Per-track history (smoothing, velocity, face cache) is forgotten once a
+# track has not been seen for this long, so memory does not grow forever.
+TRACK_RETENTION_S = 5.0
 
 try:
     import supervision as sv
@@ -32,7 +44,9 @@ except Exception:
 logger = logging.getLogger(__name__)
 
 # 2-point linear distance calibration anchors: (pre_scaled_m, real_distance_m)
-# Derived from: 0.50m real -> 2.50 pre-scaled, 1.50m real -> 3.25 pre-scaled.
+# An uncalibrated estimate of 1.00 m maps to 0.50 m real and 2.00 m maps to
+# 1.50 m real. Above 1.00 m this is "estimate - 0.50 m"; below it the estimate
+# is scaled down proportionally towards 0 (see _estimate_distance_m).
 CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = (1.00, 0.50)
 CALIBRATION_ANCHOR_FAR: Tuple[float, float] = (2.00, 1.50)
 
@@ -58,15 +72,6 @@ REFERENCE_HEIGHTS_M: Dict[str, float] = {
     "potted plant": 0.60,
     "stop sign": 0.75,
 }
-
-
-def classify_sector(angle_deg: float) -> str:
-    """Classify horizontal polar angle into left, center, or right sector."""
-    if angle_deg < -12.0:
-        return "left"
-    if angle_deg > 12.0:
-        return "right"
-    return "center"
 
 
 @dataclass
@@ -101,7 +106,7 @@ class SpatialEngine:
 
     def __init__(
         self,
-        yolo_model_path: str = "yolov8n.pt",
+        yolo_model_path: str = DEFAULT_YOLO_PATH,
         depth_model_id: str = "depth-anything/Depth-Anything-V2-Small-hf",
         fov_deg: float = 70.0,
         conf_threshold: float = 0.35,
@@ -141,6 +146,8 @@ class SpatialEngine:
             lambda: deque(maxlen=self.history_len)
         )
         self._ema_distances: Dict[int, float] = {}
+        self._last_seen: Dict[int, float] = {}
+        self._face_lookups_left: int = 0
         self.max_face_dist_m = float(max_face_dist_m)
         self.face_interval_s = float(face_interval_s)
         self._face_cache: Dict[int, Tuple[float, str, str, float]] = {}
@@ -251,11 +258,19 @@ class SpatialEngine:
         raw_tracks = self._run_tracking(frame)
         self._update_depth_scale(raw_tracks, depth_norm, w)
 
+        # At most one new face lookup per frame: face recognition is heavy on
+        # CPU, and several people walking in at once would stall the video.
+        self._face_lookups_left = 1
+
         detections: List[SpatialDetection] = []
         for track in raw_tracks:
             x1, y1, x2, y2 = track["bbox"]
             track_id = track["track_id"]
             label = track["label"]
+            # Negative ids mean the tracker has not assigned a real id yet;
+            # such boxes get no smoothing/velocity history, otherwise
+            # different objects would share it from frame to frame.
+            is_tracked = track_id >= 0
 
             raw_distance_m = self._estimate_distance_m(
                 label=label,
@@ -263,13 +278,21 @@ class SpatialEngine:
                 depth_norm=depth_norm,
                 frame_width=w,
             )
-            distance_m = self._smooth_distance(track_id, raw_distance_m)
-            velocity_mps = self._compute_velocity_mps(track_id, now, distance_m)
+            if is_tracked:
+                self._last_seen[track_id] = now
+                distance_m = self._smooth_distance(track_id, raw_distance_m)
+                velocity_mps = self._compute_velocity_mps(track_id, now, distance_m)
+            else:
+                distance_m = raw_distance_m
+                velocity_mps = 0.0
             angle_deg = self._project_angle_deg(x1, x2, w)
 
-            person_name, person_role, face_conf = self._recognize_person(
-                frame, track_id, label, (x1, y1, x2, y2), distance_m, now
-            )
+            if is_tracked:
+                person_name, person_role, face_conf = self._recognize_person(
+                    frame, track_id, label, (x1, y1, x2, y2), distance_m, now
+                )
+            else:
+                person_name, person_role, face_conf = "", "", 0.0
 
             detections.append(
                 SpatialDetection(
@@ -292,6 +315,7 @@ class SpatialEngine:
                 )
             )
         self._last_detections = detections
+        self._prune_stale_tracks(now)
 
         t_end = time.perf_counter()
         inference_ms = (t_end - t_start) * 1000.0
@@ -338,10 +362,12 @@ class SpatialEngine:
         xyxy_list = boxes.xyxy.cpu().numpy()
         conf_list = boxes.conf.cpu().numpy()
         cls_list = boxes.cls.cpu().numpy().astype(int)
+        # Before the tracker confirms a track it returns no ids. Use negative
+        # placeholders so these boxes never share history with real tracks.
         id_list = (
             boxes.id.cpu().numpy().astype(int)
             if boxes.id is not None
-            else list(range(len(xyxy_list)))
+            else [-(i + 1) for i in range(len(xyxy_list))]
         )
 
         tracks: List[Dict[str, Any]] = []
@@ -483,6 +509,16 @@ class SpatialEngine:
             calibrated = self.cal_a * distance_m + self.cal_b
         return round(float(np.clip(calibrated, 0.10, 50.0)), 2)
 
+    def _prune_stale_tracks(self, now: float) -> None:
+        """Forget smoothing, velocity and face data of tracks that are gone."""
+        cutoff = now - TRACK_RETENTION_S
+        stale = [tid for tid, seen in self._last_seen.items() if seen < cutoff]
+        for tid in stale:
+            self._last_seen.pop(tid, None)
+            self._track_history.pop(tid, None)
+            self._ema_distances.pop(tid, None)
+            self._face_cache.pop(tid, None)
+
     def _smooth_distance(self, track_id: int, raw_distance_m: float) -> float:
         """Apply per-track EMA smoothing to suppress frame-to-frame depth jitter."""
         prev = self._ema_distances.get(track_id)
@@ -530,6 +566,14 @@ class SpatialEngine:
         cached = self._face_cache.get(track_id)
         if cached is not None and (now - cached[0]) < self.face_interval_s:
             return cached[1], cached[2], cached[3]
+
+        if self._face_lookups_left <= 0:
+            # Budget for this frame used up: keep the last known answer and
+            # try again on a later frame.
+            if cached is not None:
+                return cached[1], cached[2], cached[3]
+            return "", "", 0.0
+        self._face_lookups_left -= 1
 
         h, w = frame.shape[:2]
         x1, y1, x2, y2 = bbox
@@ -638,6 +682,21 @@ class SpatialEngine:
         return round(float(np.clip(angle, -half_fov, half_fov)), 1)
 
 
+def _overlay_subject(det: SpatialDetection) -> str:
+    """Name shown on the video overlay.
+
+    OpenCV's built-in fonts only draw ASCII, so a name or role written in
+    Arabic would come out as "???". In that case show the object label; the
+    dashboard (HTML) still shows the full name.
+    """
+    if det.person_name and det.person_name != "Unknown":
+        text = f"{det.person_role} {det.person_name}".strip()
+        if text.isascii():
+            return text
+        return f"{det.label} (known)"
+    return det.label
+
+
 def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
     """Draw tracked bounding boxes with supervision (or OpenCV fallback)."""
     annotated = frame.copy()
@@ -649,12 +708,8 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
         class_ids = np.zeros(len(result.detections), dtype=int)
         tracker_ids = np.array([d.track_id for d in result.detections], dtype=int)
         labels = [
-            (
-                f"ID:{d.track_id} {d.person_role} {d.person_name}".strip()
-                if d.person_name and d.person_name != "Unknown"
-                else f"ID:{d.track_id} {d.label}"
-            )
-            + f" | {d.distance_m:.2f}m | {d.angle_deg:+.1f}deg | {d.velocity_mps:+.2f}m/s"
+            f"ID:{d.track_id} {_overlay_subject(d)}"
+            f" | {d.distance_m:.2f}m | {d.angle_deg:+.1f}deg | {d.velocity_mps:+.2f}m/s"
             for d in result.detections
         ]
         sv_dets = sv.Detections(xyxy=xyxy, class_id=class_ids, tracker_id=tracker_ids)
@@ -673,7 +728,7 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
 
         header = (
-            f"ID:{det.track_id} {det.label} | "
+            f"ID:{det.track_id} {_overlay_subject(det)} | "
             f"{det.distance_m:.2f}m | {det.angle_deg:+.1f}deg | "
             f"{det.velocity_mps:+.2f}m/s"
         )
