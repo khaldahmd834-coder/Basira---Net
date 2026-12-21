@@ -14,14 +14,29 @@ logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
+# Default paths are anchored to this file's folder, not the current working
+# directory, so the registry is found no matter where the app is started from.
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_KNOWN_DIR = BASE_DIR / "known_faces"
+DEFAULT_CACHE_PATH = BASE_DIR / "data" / "known_faces_cache.npz"
+
+
+def _largest_face(faces: List[Any]) -> Any:
+    """Pick the face with the biggest bounding box (the person in the crop)."""
+    def area(face: Any) -> float:
+        x1, y1, x2, y2 = [float(v) for v in face.bbox[:4]]
+        return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+    return max(faces, key=area)
+
 
 class FaceRegistry:
     """Loads, caches, and matches known face embeddings using InsightFace."""
 
     def __init__(
         self,
-        known_dir: Path | str = "known_faces",
-        cache_path: Path | str = "data/known_faces_cache.npz",
+        known_dir: Path | str = DEFAULT_KNOWN_DIR,
+        cache_path: Path | str = DEFAULT_CACHE_PATH,
         similarity_threshold: float = 0.48,
     ) -> None:
         self.known_dir = Path(known_dir)
@@ -65,10 +80,10 @@ class FaceRegistry:
     def _load_or_build(self) -> None:
         if self.cache_path.exists():
             try:
-                data = np.load(self.cache_path, allow_pickle=False)
-                embs = data["embeddings"].astype(np.float32)
-                names = [str(x) for x in data["names"].tolist()]
-                roles = [str(x) for x in data["roles"].tolist()]
+                with np.load(self.cache_path, allow_pickle=False) as data:
+                    embs = data["embeddings"].astype(np.float32)
+                    names = [str(x) for x in data["names"].tolist()]
+                    roles = [str(x) for x in data["roles"].tolist()]
                 if len(embs) > 0:
                     self._embeddings = embs
                     self._names = names
@@ -116,7 +131,7 @@ class FaceRegistry:
                 faces = self._app.get(img)
                 if not faces:
                     continue
-                emb = faces[0].normed_embedding.astype(np.float32)
+                emb = _largest_face(faces).normed_embedding.astype(np.float32)
                 embs.append(emb)
                 names.append(display_name)
                 roles.append(role_title)
@@ -153,7 +168,9 @@ class FaceRegistry:
         if not faces:
             return "Unknown", "", 0.0
 
-        emb = faces[0].normed_embedding.astype(np.float32)
+        # The crop is padded around one person box; the largest face is that
+        # person, not someone partly visible behind them.
+        emb = _largest_face(faces).normed_embedding.astype(np.float32)
         sims = self._embeddings @ emb
         best_idx = int(np.argmax(sims))
         best_sim = float(sims[best_idx])

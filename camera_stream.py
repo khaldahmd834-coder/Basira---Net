@@ -66,7 +66,14 @@ class VideoStream(threading.Thread):
         target_fps: int = 60,
         fps_window: int = 30,
         labels: Optional[Dict[SourceType, str]] = None,
+        require_source: bool = True,
     ) -> None:
+        """Open the first working source.
+
+        With require_source=False the stream starts even when no camera can
+        be opened (active_source stays None); a camera can be chosen later
+        with switch_source(). With True (the default) it raises RuntimeError.
+        """
         super().__init__(daemon=True, name="BasiraVideoStream")
 
         self._sources: List[SourceType] = _normalize_sources(source, sources)
@@ -86,8 +93,13 @@ class VideoStream(threading.Thread):
         self._timestamps: deque[float] = deque(maxlen=max(2, fps_window))
 
         if not self._open_first_available(self._sources):
-            raise RuntimeError(
-                f"Unable to open any configured video source: {self._sources}"
+            if require_source:
+                raise RuntimeError(
+                    f"Unable to open any configured video source: {self._sources}"
+                )
+            logger.warning(
+                "No video source could be opened (%s); starting without a camera",
+                self._sources,
             )
 
     @property
