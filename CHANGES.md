@@ -126,6 +126,16 @@ The comment above `CALIBRATION_ANCHOR_NEAR/FAR` described different numbers
 from the actual settings. It now explains what the settings really do
 (above 1 m: estimate minus 0.5 m).
 
+### 3.6b Distance calibration re-fitted to real measurements — `spatial_engine.py`
+**Before:** a person standing 1 m from the camera was shown at 1.8 m, and at
+2 m was shown at 3.0 m (measured with a tape).
+**Now:** `CALIBRATION_ANCHOR_NEAR/FAR` were re-fitted to those two
+measurements, so the same positions now show 1.0 m and 2.0 m.
+*Limit:* only checked up to 2 m. At 1–2 m the camera sees only part of a
+person's body, and from about 3 m it sees the whole body, which changes the
+raw estimate. Please measure again at 3 m and 4 m; if those are off, the
+calibration needs a third point.
+
 ### 3.7 Arabic names on the video overlay — `spatial_engine.py`
 OpenCV can only draw Latin letters, so Arabic names showed as `???`. The
 overlay now shows `person (known)` for those; the dashboard (HTML) still

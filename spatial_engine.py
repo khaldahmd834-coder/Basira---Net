@@ -44,11 +44,15 @@ except Exception:
 logger = logging.getLogger(__name__)
 
 # 2-point linear distance calibration anchors: (pre_scaled_m, real_distance_m)
-# An uncalibrated estimate of 1.00 m maps to 0.50 m real and 2.00 m maps to
-# 1.50 m real. Above 1.00 m this is "estimate - 0.50 m"; below it the estimate
-# is scaled down proportionally towards 0 (see _estimate_distance_m).
-CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = (1.00, 0.50)
-CALIBRATION_ANCHOR_FAR: Tuple[float, float] = (2.00, 1.50)
+# Measured with a person standing in front of the camera (tape-measured):
+#   real 1.00 m -> uncalibrated estimate 2.30 m
+#   real 2.00 m -> uncalibrated estimate 3.50 m
+# Above the near anchor this is a straight line through both points
+# (real = 0.833 * estimate - 0.917); below it the estimate is scaled down
+# proportionally towards 0 (see _estimate_distance_m).
+# Not yet checked beyond 2 m: re-measure at 3-4 m and add/adjust if needed.
+CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = (2.30, 1.00)
+CALIBRATION_ANCHOR_FAR: Tuple[float, float] = (3.50, 2.00)
 
 # Approximate real-world heights (meters) for common COCO classes used to
 # calibrate relative monocular depth into metric distances.
