@@ -3,6 +3,8 @@
 Combines YOLOv8n object tracking, Depth-Anything-V2-Small monocular depth
 estimation, reference-height metric calibration, per-track approach velocity,
 and horizontal FOV polar angle projection.
+
+Standalone window (no web UI):  python -m basira.spatial_engine
 """
 
 from __future__ import annotations
@@ -13,21 +15,12 @@ import logging
 import math
 from pathlib import Path
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
 
-from sectors import classify_sector
-
-BASE_DIR = Path(__file__).resolve().parent
-# Kept next to the code (not in the current working directory) so the model
-# is downloaded once and found again wherever the app is started from.
-DEFAULT_YOLO_PATH = str(BASE_DIR / "yolov8n.pt")
-
-# Per-track history (smoothing, velocity, face cache) is forgotten once a
-# track has not been seen for this long, so memory does not grow forever.
-TRACK_RETENTION_S = 5.0
+from basira import paths, rules
 
 try:
     import supervision as sv
@@ -43,10 +36,16 @@ except Exception:
 
 logger = logging.getLogger(__name__)
 
+# Per-track history (smoothing, velocity, face cache) is forgotten once a
+# track has not been seen for this long, so memory does not grow forever.
+TRACK_RETENTION_S = 5.0
+
 # 2-point linear distance calibration anchors: (pre_scaled_m, real_distance_m)
 # An uncalibrated estimate of 1.00 m maps to 0.50 m real and 2.00 m maps to
 # 1.50 m real. Above 1.00 m this is "estimate - 0.50 m"; below it the estimate
 # is scaled down proportionally towards 0 (see _estimate_distance_m).
+# KNOWN ISSUE: measured on the exhibition camera, a person at 1 m reads
+# ~1.8 m and at 2 m reads ~3.0 m. See docs/ENGINEERING_REPORT.md (R1).
 CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = (1.00, 0.50)
 CALIBRATION_ANCHOR_FAR: Tuple[float, float] = (2.00, 1.50)
 
@@ -73,12 +72,15 @@ REFERENCE_HEIGHTS_M: Dict[str, float] = {
     "stop sign": 0.75,
 }
 
+# Backward-compatible re-export (older code imported it from here).
+classify_sector = rules.classify_sector
+
 
 @dataclass
 class SpatialDetection:
     """Structured spatial state for a single tracked object."""
 
-    track_id: int
+    track_id: int  # negative = tracker has not confirmed this object yet
     label: str
     confidence: float
     bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
@@ -87,6 +89,7 @@ class SpatialDetection:
     angle_deg: float  # -fov/2 (left) to +fov/2 (right)
     sector: str = "center"
     motion_intent: str = "STEADY"
+    threat: str = "low"  # "high" | "near" | "low" (see rules.threat_level)
     person_name: str = ""
     person_role: str = ""
     face_confidence: float = 0.0
@@ -106,9 +109,9 @@ class SpatialEngine:
 
     def __init__(
         self,
-        yolo_model_path: str = DEFAULT_YOLO_PATH,
-        depth_model_id: str = "depth-anything/Depth-Anything-V2-Small-hf",
-        fov_deg: float = 70.0,
+        yolo_model_path: Optional[str] = None,
+        depth_model_id: str = paths.DEPTH_MODEL_ID,
+        fov_deg: float = rules.FOV_DEG,
         conf_threshold: float = 0.35,
         imgsz: int = 320,
         depth_stride: int = 3,
@@ -122,8 +125,15 @@ class SpatialEngine:
         max_face_dist_m: float = 3.5,
         face_interval_s: float = 1.5,
         face_registry: Optional[Any] = None,
+        enable_faces: bool = True,
         device: Optional[str] = None,
+        load_models: bool = True,
     ) -> None:
+        """Build the engine.
+
+        load_models=False skips YOLO and the depth model (no detections,
+        geometric depth fallback); used by the tests and for UI dry runs.
+        """
         self.fov_deg = float(fov_deg)
         self.conf_threshold = float(conf_threshold)
         self.imgsz = int(imgsz)
@@ -140,37 +150,55 @@ class SpatialEngine:
         self.cal_b = y1 - self.cal_a * x1
         self.ema_alpha = float(np.clip(ema_alpha, 0.05, 1.0))
 
-        self._configure_cpu_threads(self.cpu_threads)
-
         self._track_history: Dict[int, Deque[Tuple[float, float]]] = defaultdict(
             lambda: deque(maxlen=self.history_len)
         )
         self._ema_distances: Dict[int, float] = {}
         self._last_seen: Dict[int, float] = {}
-        self._face_lookups_left: int = 0
         self.max_face_dist_m = float(max_face_dist_m)
         self.face_interval_s = float(face_interval_s)
         self._face_cache: Dict[int, Tuple[float, str, str, float]] = {}
-        if face_registry is not None:
-            self._face_registry = face_registry
-        else:
-            try:
-                from face_engine import FaceRegistry
-
-                self._face_registry = FaceRegistry()
-            except Exception:
-                self._face_registry = None
+        self._face_pending: Set[int] = set()
         self._proc_timestamps: Deque[float] = deque(maxlen=30)
         self._frame_count: int = 0
         self._cached_depth_norm: Optional[np.ndarray] = None
         self._cached_depth_heatmap: Optional[np.ndarray] = None
         self._last_detections: List[SpatialDetection] = []
+        # Set from another thread (camera switch); consumed at the start of
+        # the next process_frame() call on the pipeline thread.
+        self._reset_requested = False
+        self._tracker_needs_reset = False
 
-        self._device = self._resolve_device(device)
-        self._yolo = self._load_yolo(yolo_model_path)
-        self._depth_processor, self._depth_model = self._load_depth_model(
-            depth_model_id
-        )
+        self._face_registry = face_registry
+        if self._face_registry is None and enable_faces:
+            try:
+                from basira.face_engine import FaceRegistry
+
+                self._face_registry = FaceRegistry()
+            except Exception as exc:
+                logger.warning("Face registry unavailable: %s", exc)
+                self._face_registry = None
+        self._face_worker: Optional[Any] = None
+        if self._face_registry is not None and getattr(
+            self._face_registry, "known_status", "disabled"
+        ) == "ready":
+            from basira.face_engine import FaceWorker
+
+            self._face_worker = FaceWorker(self._face_registry)
+
+        self._device = "cpu"
+        self._yolo: Any = None
+        self._depth_processor: Any = None
+        self._depth_model: Any = None
+        if load_models:
+            self._configure_cpu_threads(self.cpu_threads)
+            self._device = self._resolve_device(device)
+            self._yolo = self._load_yolo(yolo_model_path)
+            self._depth_processor, self._depth_model = self._load_depth_model(
+                depth_model_id
+            )
+
+    # ------------------------------------------------------------------ setup
 
     @staticmethod
     def _configure_cpu_threads(num_threads: int) -> None:
@@ -197,12 +225,20 @@ class SpatialEngine:
             return "cpu"
 
     @staticmethod
-    def _load_yolo(model_path: str) -> Any:
+    def _load_yolo(model_path: Optional[str]) -> Any:
+        weights = paths.yolo_weights_path() if model_path is None else Path(model_path)
+        if paths.offline_mode() and not weights.exists():
+            logger.warning(
+                "Offline mode and YOLO weights not found at %s; running without detections "
+                "(run scripts/prefetch_models.py once with internet)", weights
+            )
+            return None
         try:
             from ultralytics import YOLO
 
-            model = YOLO(model_path)
-            logger.info("Loaded YOLO model: %s", model_path)
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            model = YOLO(str(weights))
+            logger.info("Loaded YOLO model: %s", weights)
             return model
         except Exception as exc:
             logger.warning("YOLO unavailable (%s); running without detections", exc)
@@ -210,11 +246,14 @@ class SpatialEngine:
 
     def _load_depth_model(self, model_id: str) -> Tuple[Any, Any]:
         try:
-            import torch
             from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
-            processor = AutoImageProcessor.from_pretrained(model_id)
-            model = AutoModelForDepthEstimation.from_pretrained(model_id)
+            kwargs = {
+                "cache_dir": str(paths.HF_CACHE_DIR),
+                "local_files_only": paths.offline_mode(),
+            }
+            processor = AutoImageProcessor.from_pretrained(model_id, **kwargs)
+            model = AutoModelForDepthEstimation.from_pretrained(model_id, **kwargs)
             model.to(self._device)
             model.eval()
             logger.info("Loaded depth model %s on %s", model_id, self._device)
@@ -227,6 +266,51 @@ class SpatialEngine:
             )
             return None, None
 
+    def status(self) -> Dict[str, str]:
+        """What actually loaded, for the dashboard's health chips."""
+        faces = "disabled"
+        if self._face_registry is not None:
+            faces = str(getattr(self._face_registry, "known_status", "disabled"))
+        return {
+            "detector": "ready" if self._yolo is not None else "unavailable",
+            "depth": "ready" if self._depth_model is not None else "fallback",
+            "faces": faces,
+            "device": self._device,
+        }
+
+    def reset_tracking(self) -> None:
+        """Forget all tracks (call after switching camera). Thread-safe."""
+        self._reset_requested = True
+
+    def stop(self) -> None:
+        if self._face_worker is not None:
+            self._face_worker.stop()
+
+    # -------------------------------------------------------------- per frame
+
+    def _apply_pending_reset(self) -> None:
+        if not self._reset_requested:
+            return
+        self._reset_requested = False
+        self._track_history.clear()
+        self._ema_distances.clear()
+        self._last_seen.clear()
+        self._face_cache.clear()
+        self._face_pending.clear()
+        self._cached_depth_norm = None
+        self._cached_depth_heatmap = None
+        self._last_detections = []
+        # Track ids from the old camera must not continue on the new one.
+        self._tracker_needs_reset = True
+
+    def _collect_face_results(self, now: float) -> None:
+        if self._face_worker is None:
+            return
+        for track_id, name, role, conf in self._face_worker.take_results():
+            self._face_pending.discard(track_id)
+            if track_id in self._last_seen:  # ignore tracks already forgotten
+                self._face_cache[track_id] = (now, name, role, conf)
+
     def process_frame(
         self, frame: np.ndarray, timestamp: Optional[float] = None
     ) -> SpatialResult:
@@ -234,6 +318,9 @@ class SpatialEngine:
         t_start = time.perf_counter()
         now = float(timestamp) if timestamp is not None else t_start
         h, w = frame.shape[:2]
+
+        self._apply_pending_reset()
+        self._collect_face_results(now)
 
         run_depth = (
             self._cached_depth_norm is None
@@ -258,10 +345,6 @@ class SpatialEngine:
         raw_tracks = self._run_tracking(frame)
         self._update_depth_scale(raw_tracks, depth_norm, w)
 
-        # At most one new face lookup per frame: face recognition is heavy on
-        # CPU, and several people walking in at once would stall the video.
-        self._face_lookups_left = 1
-
         detections: List[SpatialDetection] = []
         for track in raw_tracks:
             x1, y1, x2, y2 = track["bbox"]
@@ -282,17 +365,16 @@ class SpatialEngine:
                 self._last_seen[track_id] = now
                 distance_m = self._smooth_distance(track_id, raw_distance_m)
                 velocity_mps = self._compute_velocity_mps(track_id, now, distance_m)
-            else:
-                distance_m = raw_distance_m
-                velocity_mps = 0.0
-            angle_deg = self._project_angle_deg(x1, x2, w)
-
-            if is_tracked:
                 person_name, person_role, face_conf = self._recognize_person(
                     frame, track_id, label, (x1, y1, x2, y2), distance_m, now
                 )
             else:
+                distance_m = raw_distance_m
+                velocity_mps = 0.0
                 person_name, person_role, face_conf = "", "", 0.0
+
+            angle_deg = self._project_angle_deg(x1, x2, w)
+            sector = rules.classify_sector(angle_deg)
 
             detections.append(
                 SpatialDetection(
@@ -303,12 +385,9 @@ class SpatialEngine:
                     distance_m=distance_m,
                     velocity_mps=velocity_mps,
                     angle_deg=angle_deg,
-                    sector=classify_sector(angle_deg),
-                    motion_intent=(
-                        "APPROACHING"
-                        if velocity_mps < -0.25
-                        else ("MOVING AWAY" if velocity_mps > 0.25 else "STEADY")
-                    ),
+                    sector=sector,
+                    motion_intent=rules.motion_intent(velocity_mps),
+                    threat=rules.threat_level(sector, distance_m, velocity_mps),
                     person_name=person_name,
                     person_role=person_role,
                     face_confidence=face_conf,
@@ -343,10 +422,14 @@ class SpatialEngine:
 
         import torch
 
+        # persist=False re-creates the tracker, so ids restart after a
+        # camera switch instead of continuing from the old scene.
+        persist = not self._tracker_needs_reset
+        self._tracker_needs_reset = False
         with torch.inference_mode():
             results = self._yolo.track(
                 frame,
-                persist=True,
+                persist=persist,
                 conf=self.conf_threshold,
                 imgsz=self.imgsz,
                 verbose=False,
@@ -371,9 +454,7 @@ class SpatialEngine:
         )
 
         tracks: List[Dict[str, Any]] = []
-        for idx, (xyxy, conf, cls_id, track_id) in enumerate(
-            zip(xyxy_list, conf_list, cls_list, id_list)
-        ):
+        for xyxy, conf, cls_id, track_id in zip(xyxy_list, conf_list, cls_list, id_list):
             x1, y1, x2, y2 = [int(v) for v in xyxy]
             bw = max(1, x2 - x1)
             bh = max(1, y2 - y1)
@@ -394,7 +475,7 @@ class SpatialEngine:
         """Return a [0, 1] relative inverse-depth map (1.0 = closest)."""
         h, w = frame.shape[:2]
         if self._depth_model is None or self._depth_processor is None:
-            # Clean offline fallback: vertical ground-plane gradient
+            # Offline fallback: vertical ground-plane gradient
             grad = np.linspace(0.15, 0.95, h, dtype=np.float32)[:, None]
             return np.repeat(grad, w, axis=1)
 
@@ -518,6 +599,7 @@ class SpatialEngine:
             self._track_history.pop(tid, None)
             self._ema_distances.pop(tid, None)
             self._face_cache.pop(tid, None)
+            self._face_pending.discard(tid)
 
     def _smooth_distance(self, track_id: int, raw_distance_m: float) -> float:
         """Apply per-track EMA smoothing to suppress frame-to-frame depth jitter."""
@@ -555,38 +637,32 @@ class SpatialEngine:
         distance_m: float,
         now: float,
     ) -> Tuple[str, str, float]:
+        """Return the last known face match; queue a fresh one when due.
+
+        Never blocks: matching happens on the FaceWorker thread and its
+        answer is picked up on a later frame.
+        """
         if (
             label != "person"
-            or self._face_registry is None
-            or getattr(self._face_registry, "known_status", "disabled") != "ready"
+            or self._face_worker is None
             or distance_m > self.max_face_dist_m
         ):
             return "", "", 0.0
 
         cached = self._face_cache.get(track_id)
-        if cached is not None and (now - cached[0]) < self.face_interval_s:
+        fresh = cached is not None and (now - cached[0]) < self.face_interval_s
+        if not fresh and track_id not in self._face_pending:
+            h, w = frame.shape[:2]
+            x1, y1, x2, y2 = bbox
+            pad_x = int((x2 - x1) * 0.15)
+            pad_y = int((y2 - y1) * 0.15)
+            crop = frame[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)]
+            if crop.size > 0 and self._face_worker.submit(track_id, crop):
+                self._face_pending.add(track_id)
+
+        if cached is not None:
             return cached[1], cached[2], cached[3]
-
-        if self._face_lookups_left <= 0:
-            # Budget for this frame used up: keep the last known answer and
-            # try again on a later frame.
-            if cached is not None:
-                return cached[1], cached[2], cached[3]
-            return "", "", 0.0
-        self._face_lookups_left -= 1
-
-        h, w = frame.shape[:2]
-        x1, y1, x2, y2 = bbox
-        pad_x = int((x2 - x1) * 0.15)
-        pad_y = int((y2 - y1) * 0.15)
-        cx1 = max(0, x1 - pad_x)
-        cy1 = max(0, y1 - pad_y)
-        cx2 = min(w, x2 + pad_x)
-        cy2 = min(h, y2 + pad_y)
-        crop = frame[cy1:cy2, cx1:cx2]
-        name, role, conf = self._face_registry.match_face(crop)
-        self._face_cache[track_id] = (now, name, role, conf)
-        return name, role, conf
+        return "", "", 0.0
 
     def describe_scene(
         self, detections: Optional[List[SpatialDetection]] = None
@@ -600,58 +676,48 @@ class SpatialEngine:
             counts_by_label[d.label] += 1
             sectors[d.sector] = sectors.get(d.sector, 0) + 1
 
-        center_hazards = [
-            d for d in dets
-            if d.sector == "center" and (d.distance_m <= 2.5 or (d.velocity_mps < -0.25 and d.distance_m <= 3.5))
-        ]
-        left_hazards = [d for d in dets if d.sector == "left" and d.distance_m < 1.0]
-        right_hazards = [d for d in dets if d.sector == "right" and d.distance_m < 1.0]
+        hazards = {
+            side: [
+                d for d in dets
+                if d.sector == side and rules.is_path_hazard(d.sector, d.distance_m, d.velocity_mps)
+            ]
+            for side in ("left", "center", "right")
+        }
 
-        forward_clear = len(center_hazards) == 0 and not left_hazards and not right_hazards
-        if center_hazards:
+        forward_clear = not any(hazards.values())
+        if hazards["center"]:
             path_status = "OBSTACLE AHEAD"
-        elif left_hazards and right_hazards:
+        elif hazards["left"] and hazards["right"]:
             path_status = "NEARBY OBSTACLE"
-        elif left_hazards:
+        elif hazards["left"]:
             path_status = "OBSTACLE LEFT"
-        elif right_hazards:
+        elif hazards["right"]:
             path_status = "OBSTACLE RIGHT"
         else:
             path_status = "PATH CLEAR"
 
-        priority_det: Optional[SpatialDetection] = None
-        if dets:
-            priority_det = min(
-                dets,
-                key=lambda d: d.distance_m - max(0.0, -d.velocity_mps) * 0.8,
-            )
+        # Same choice as the spoken alert (rules.pick_priority); when nothing
+        # is within alert range, fall back to the nearest object.
+        priority_det: Optional[SpatialDetection] = rules.pick_priority(dets)
+        if priority_det is None and dets:
+            priority_det = min(dets, key=lambda d: d.distance_m)
 
-        if not dets:
+        if not dets or priority_det is None:
             summary = "Path clear. No objects detected."
         else:
             items = ", ".join(f"{cnt} {lbl}" for lbl, cnt in counts_by_label.items())
-            assert priority_det is not None
-            dist_str = (
-                f"{priority_det.distance_m:.1f} meters"
-                if priority_det.distance_m < 2.0
-                else f"{int(round(priority_det.distance_m))} meters"
+            dist_str = rules.spoken_distance(priority_det.distance_m)
+            loc = rules.location_phrase(priority_det.sector)
+            target_desc = rules.subject_name(
+                priority_det.label, priority_det.person_name, priority_det.person_role
             )
-            loc = "ahead" if priority_det.sector == "center" else f"on the {priority_det.sector}"
-            target_desc = (
-                f"{priority_det.person_role} {priority_det.person_name}".strip()
-                if priority_det.person_name and priority_det.person_name != "Unknown"
-                else priority_det.label
-            )
-            if path_status == "PATH CLEAR":
-                summary = f"Path clear. {len(dets)} detected: {items}. Nearest is {target_desc} {loc} at {dist_str}."
-            elif path_status == "OBSTACLE AHEAD":
-                summary = f"Obstacle ahead. {target_desc} {loc} at {dist_str}."
-            elif path_status == "OBSTACLE LEFT":
-                summary = f"Obstacle on the left. {target_desc} {loc} at {dist_str}."
-            elif path_status == "OBSTACLE RIGHT":
-                summary = f"Obstacle on the right. {target_desc} {loc} at {dist_str}."
-            else:
-                summary = f"Nearby obstacle. {target_desc} {loc} at {dist_str}."
+            lead = {
+                "PATH CLEAR": f"Path clear. {len(dets)} detected: {items}. Most important:",
+                "OBSTACLE AHEAD": "Obstacle ahead.",
+                "OBSTACLE LEFT": "Obstacle on the left.",
+                "OBSTACLE RIGHT": "Obstacle on the right.",
+            }.get(path_status, "Nearby obstacle.")
+            summary = f"{lead} {target_desc} {loc} at {dist_str}."
 
         return {
             "total_objects": len(dets),
@@ -697,6 +763,9 @@ def _overlay_subject(det: SpatialDetection) -> str:
     return det.label
 
 
+_THREAT_BGR = {"high": (109, 77, 255), "near": (67, 159, 255), "low": (168, 229, 0)}
+
+
 def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
     """Draw tracked bounding boxes with supervision (or OpenCV fallback)."""
     annotated = frame.copy()
@@ -724,7 +793,7 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
 
     for det in result.detections:
         x1, y1, x2, y2 = det.bbox
-        color = (0, 140, 255) if det.velocity_mps < -0.3 else (0, 255, 160)
+        color = _THREAT_BGR.get(det.threat, _THREAT_BGR["low"])
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
 
         header = (
@@ -758,8 +827,8 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
     return annotated
 
 
-if __name__ == "__main__":
-    from camera_stream import VideoStream
+def main() -> None:
+    from basira.camera_stream import VideoStream
 
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
@@ -795,9 +864,15 @@ if __name__ == "__main__":
                 break
             if key in (ord("s"), ord("S")):
                 stream.toggle_source()
+                engine.reset_tracking()
             if key in (ord("d"), ord("D")):
                 show_depth = not show_depth
     finally:
         print()
+        engine.stop()
         stream.stop()
         cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

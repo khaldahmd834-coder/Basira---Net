@@ -1,4 +1,7 @@
-"""Spatial audio guidance (stereo sonar + offline English TTS) for Basira-Net."""
+"""Spatial audio guidance (stereo sonar + offline English TTS) for Basira-Net.
+
+Try it without a camera:  python -m basira.audio_guidance
+"""
 
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import wave
 
 import numpy as np
 
-from sectors import classify_sector
+from basira import rules
 
 try:
     import winsound
@@ -57,30 +60,15 @@ def _extract_detection(det: Any) -> Tuple[int, str, float, float, float, str, st
     )
 
 
-def detection_risk(distance_m: float, velocity_mps: float) -> float:
-    """Risk score: higher for closer and for approaching objects."""
-    approach_bonus = max(0.0, -velocity_mps) * 1.5
-    return (1.0 / max(distance_m, 0.25)) + approach_bonus
+# Backward-compatible names (the rules now live in basira.rules).
+detection_risk = rules.risk_score
 
 
 def pick_priority_detection(
-    detections: Iterable[Any], max_distance_m: float = 5.0
+    detections: Iterable[Any], max_distance_m: float = rules.ALERT_DISTANCE_M
 ) -> Optional[Any]:
-    """Return the single most urgent detection within max_distance_m, or None.
-
-    Both the spoken alert and the dashboard alert text use this, so they
-    always talk about the same object.
-    """
-    best: Optional[Any] = None
-    best_risk = -1.0
-    for det in detections:
-        _, _, dist_m, vel_mps, _, _, _ = _extract_detection(det)
-        if dist_m > max_distance_m:
-            continue
-        risk = detection_risk(dist_m, vel_mps)
-        if risk > best_risk:
-            best, best_risk = det, risk
-    return best
+    """The most urgent detection within range; see rules.pick_priority."""
+    return rules.pick_priority(detections, max_distance_m)
 
 
 def format_english_alert(
@@ -92,23 +80,16 @@ def format_english_alert(
     person_role: str = "",
 ) -> str:
     """Build a concise English navigation warning."""
-    sector = classify_sector(angle_deg)
-    direction = {"left": "from the left", "right": "from the right"}.get(sector, "ahead")
-
-    subject = (
-        f"{person_role} {person_name}".strip()
-        if person_name and person_name != "Unknown"
-        else label
-    )
-    action = "approaching" if velocity_mps < -0.25 else "detected"
-    dist_str = f"{distance_m:.1f} meters" if distance_m < 2.0 else f"{int(round(distance_m))} meters"
-    return f"Caution, {subject} {action} {direction} at {dist_str}"
+    subject = rules.subject_name(label, person_name, person_role)
+    action = "approaching" if rules.is_approaching(velocity_mps) else "detected"
+    direction = rules.direction_phrase(angle_deg)
+    return f"Caution, {subject} {action} {direction} at {rules.spoken_distance(distance_m)}"
 
 
 def synthesize_sonar_pulse(
     angle_deg: float,
     distance_m: float,
-    fov_half_deg: float = 35.0,
+    fov_half_deg: float = rules.HALF_FOV_DEG,
     sample_rate: int = 44100,
     duration_s: float = 0.11,
 ) -> bytes:
@@ -211,10 +192,10 @@ class AudioGuidanceEngine:
 
     def __init__(
         self,
-        max_alert_distance_m: float = 5.0,
+        max_alert_distance_m: float = rules.ALERT_DISTANCE_M,
         track_cooldown_s: float = 3.5,
         category_cooldown_s: float = 2.0,
-        fov_half_deg: float = 35.0,
+        fov_half_deg: float = rules.HALF_FOV_DEG,
         enable_tts: bool = True,
         enable_sonar: bool = True,
     ) -> None:
@@ -235,11 +216,21 @@ class AudioGuidanceEngine:
         self._last_person_alert: Dict[str, float] = {}
         self._last_sonar_time: float = 0.0
         self._last_prune: float = 0.0
+        # "loading" until the worker has tried to start the TTS voice.
+        self._speech_status: str = "loading" if self.enable_tts else "off"
 
         self._worker = threading.Thread(
             target=self._worker_loop, daemon=True, name="BasiraAudioWorker"
         )
         self._worker.start()
+
+    def status(self) -> Dict[str, str]:
+        """What audio can actually be heard, for the dashboard's health chips."""
+        if not self.enable_sonar:
+            sonar = "off"
+        else:
+            sonar = "ready" if winsound is not None else "unavailable"
+        return {"speech": self._speech_status, "sonar": sonar}
 
     def update_detections(
         self, detections: Iterable[Any], timestamp: Optional[float] = None
@@ -247,12 +238,12 @@ class AudioGuidanceEngine:
         """Score detections and enqueue prioritized sonar/speech alerts."""
         now = float(timestamp) if timestamp is not None else time.perf_counter()
 
-        best = pick_priority_detection(detections, self.max_alert_distance_m)
+        best = rules.pick_priority(detections, self.max_alert_distance_m)
         if best is None:
             return
 
         track_id, label, dist_m, vel_mps, angle_deg, p_name, p_role = _extract_detection(best)
-        risk = detection_risk(dist_m, vel_mps)
+        risk = rules.risk_score(dist_m, vel_mps)
         known_person = bool(p_name) and p_name != "Unknown"
 
         # Sonar pulse spacing scales with proximity (0.25s close -> 1.1s far)
@@ -362,7 +353,10 @@ class AudioGuidanceEngine:
             return None, False
 
     def _worker_loop(self) -> None:
-        tts_engine, tts_ready = self._init_tts() if self.enable_tts else (None, False)
+        tts_engine, tts_ready = (None, False)
+        if self.enable_tts:
+            tts_engine, tts_ready = self._init_tts()
+            self._speech_status = "ready" if tts_ready else "unavailable"
 
         while not self._stop_event.is_set():
             task = self._queue.get(timeout=0.1)
@@ -392,7 +386,7 @@ class AudioGuidanceEngine:
             self._worker.join(timeout=2.0)
 
 
-if __name__ == "__main__":
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
     audio = AudioGuidanceEngine(track_cooldown_s=3.0, category_cooldown_s=2.0)
@@ -410,3 +404,7 @@ if __name__ == "__main__":
     finally:
         audio.stop()
         print("AudioGuidanceEngine stopped.")
+
+
+if __name__ == "__main__":
+    main()

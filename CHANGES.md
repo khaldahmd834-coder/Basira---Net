@@ -1,6 +1,53 @@
-# Changes after code review
+# Changes
 
-This file lists every change made to fix the problems found in the code
+## v0.3.0 — architecture overhaul (branch `architecture-overhaul`)
+
+Full details, the audit ledger and the demo runbook are in
+[docs/ENGINEERING_REPORT.md](docs/ENGINEERING_REPORT.md). Summary:
+
+**Structure**
+- Code moved into the `basira/` package (history kept with `git mv`). New
+  modules: `pipeline.py` (MissionControl), `commands.py` (input
+  validation), `paths.py` (anchored paths, offline mode). `sectors.py`
+  became `rules.py` and now also owns threat, priority and wording rules.
+- `dashboard.html` replaced by `web/` (HTML + CSS + ES modules, no build step).
+
+**Breaking changes**
+- `python camera_stream.py` / `spatial_engine.py` / `audio_guidance.py` are now
+  `python -m basira.camera_stream` (etc.). `python app.py` and
+  `python face_engine.py --rebuild` are unchanged.
+- Models are stored in `models/` (an existing `yolov8n.pt` in the project root
+  is still used). The Depth model is cached in `models/hf/`, so it downloads
+  once more unless prefetched.
+- `import sectors` → `from basira import rules`.
+- `supervision` minimum raised to 0.22.
+
+**Fixes and hardening**
+- Server answers immediately; camera and models load in the background, with
+  live video and a "Loading AI models" banner meanwhile.
+- Health telemetry (`camera`, `models`, `detector`, `depth`, `faces`, `speech`,
+  `sonar`) shown as chips; `models: degraded` when YOLO is missing.
+- Same frame never processed twice (`VideoStream.read_latest` with sequence
+  numbers); video feed only sends new pictures.
+- Tracker restarted on camera switch (ids no longer carry over).
+- Face matching on its own thread (`FaceWorker`); never stalls a frame.
+- Face cache rebuilt automatically when photos change (fingerprint).
+- Host allow-list + same-origin check on WebSocket and POST routes (blocks
+  DNS rebinding); every command validated in `commands.py`.
+- Camera switches run in the background per connection; a second switch while
+  one runs is refused; network streams time out after 5 s.
+- Alert text, spoken alert and scene summary use one priority rule.
+- `--offline` flag and `scripts/prefetch_models.py` for exhibition prep.
+- 80 automated tests in `tests/` (fakes; no webcam or AI libraries needed).
+
+**Not changed:** the distance calibration (your revert stands; see
+report risk R1).
+
+---
+
+## v0.2 — fixes after the first code review (PR #1)
+
+This section lists every change made to fix the problems found in the code
 review. Each entry says what was wrong, what was changed, and where.
 
 Testing: the changes were checked with a test script that uses fake cameras

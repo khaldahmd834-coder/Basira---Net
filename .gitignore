@@ -1,12 +1,22 @@
-﻿__pycache__/
+﻿# Python
+__pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 .venv/
 venv/
 env/
+
+# Model weights and caches (download with scripts/prefetch_models.py)
+models/
 *.pt
 *.onnx
-*.npz
+
+# Private face data and caches: never commit photos of real people
 known_faces/
-data/known_faces_cache.npz
+data/
+*.npz
+
+# Misc
+*.log
 .DS_Store
