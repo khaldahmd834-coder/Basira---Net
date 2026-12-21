@@ -1,0 +1,12 @@
+﻿__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+*.pt
+*.onnx
+*.npz
+known_faces/
+data/known_faces_cache.npz
+.DS_Store
