@@ -4,15 +4,15 @@
 
 const $ = (id) => document.getElementById(id);
 
-const HEALTH_ORDER = ["camera", "models", "detector", "depth", "faces", "speech", "sonar"];
+const HEALTH_ORDER = ["camera", "models", "detector", "depth", "distance", "faces", "speech", "sonar"];
 const HEALTH_LABEL = {
   camera: "Camera", models: "Models", detector: "Detector", depth: "Depth",
-  faces: "Faces", speech: "Speech", sonar: "Sonar",
+  distance: "Distance", faces: "Faces", speech: "Speech", sonar: "Sonar",
 };
 const HEALTH_LEVEL = {
-  live: "ok", ready: "ok",
-  starting: "pending", loading: "pending", switching: "pending",
-  fallback: "warn", unavailable: "warn", degraded: "warn",
+  live: "ok", ready: "ok", speaking: "ok", calibrated: "ok",
+  starting: "pending", loading: "pending", switching: "pending", recovering: "pending",
+  fallback: "warn", unavailable: "warn", degraded: "warn", default: "warn",
   empty: "off", disabled: "off", off: "off",
   no_signal: "bad", failed: "bad",
 };
@@ -21,7 +21,9 @@ const HEALTH_HINT = {
   "depth:fallback": "Depth model missing: distances use a geometric guess",
   "detector:unavailable": "YOLO not loaded: no objects will be detected",
   "faces:disabled": "Face recognition not installed or turned off",
-  "faces:empty": "No reference photos in known_faces/",
+  "faces:empty": "No reference photos yet: enrol people in the Setup panel",
+  "distance:default": "Default calibration: calibrate in the Setup panel for accurate metres",
+  "speech:recovering": "The voice got stuck and is being restarted",
   "speech:unavailable": "No text-to-speech voice: sonar only",
   "sonar:unavailable": "Sonar pings play on Windows only",
   "camera:no_signal": "No frames from the camera",
@@ -29,7 +31,7 @@ const HEALTH_HINT = {
 
 const chipEls = new Map();
 
-export function renderHealth(health = {}) {
+export function renderHealth(health = {}, reasons = {}) {
   const list = $("healthChips");
   for (const key of HEALTH_ORDER) {
     const value = health[key];
@@ -51,7 +53,7 @@ export function renderHealth(health = {}) {
     const level = HEALTH_LEVEL[value] || "off";
     li.dataset.level = level;
     li.lastChild.textContent = String(value).replace(/_/g, " ");
-    li.title = HEALTH_HINT[`${key}:${value}`] || `${HEALTH_LABEL[key]}: ${value}`;
+    li.title = reasons[key] || HEALTH_HINT[`${key}:${value}`] || `${HEALTH_LABEL[key]}: ${value}`;
   }
 }
 
@@ -98,7 +100,7 @@ function renderTargets(detections, priorityId) {
         [d.track_id >= 0 ? `#${d.track_id}` : "new", "id"],
         [subject(d), ""],
         [d.sector || "", ""],
-        [fmt(d.distance_m, 2, " m"), "num"],
+        [fmt(d.distance_m, 1, " m"), "num"],
         [motion.toLowerCase(),
           motion === "APPROACHING" ? "motion-approaching" : motion === "MOVING AWAY" ? "motion-away" : ""],
       ];
@@ -117,7 +119,9 @@ function renderTargets(detections, priorityId) {
 
 export function renderTelemetry(t) {
   const health = t.health || {};
-  renderHealth(health);
+  const diag = t.diagnostics || {};
+  renderHealth(health, diag.reasons || {});
+  renderSetup(health, diag);
 
   const status = t.path_status || "STARTING";
   const badge = $("pathStatus");
@@ -154,17 +158,80 @@ export function renderTelemetry(t) {
   if (t.version) $("versionText").textContent = `Basira-Net v${t.version}`;
 }
 
-const MAX_LOG = 8;
+function setStatus(el, text, level) {
+  if (el.textContent !== text) el.textContent = text;
+  el.dataset.level = level || "";
+}
 
+function renderSetup(health, diag) {
+  // Audio
+  const audio = diag.audio || {};
+  const speech = health.speech || "unknown";
+  let audioText = `Speech ${speech}`;
+  if (audio.voice) audioText += ` · ${audio.voice}`;
+  if (audio.spoken_count !== undefined) audioText += ` · ${audio.spoken_count} spoken`;
+  if (audio.recoveries) audioText += ` · ${audio.recoveries} voice restart(s)`;
+  if (audio.last_error && speech !== "ready" && speech !== "speaking") audioText += ` · ${audio.last_error}`;
+  setStatus($("audioInfo"), audioText,
+    { ready: "ok", speaking: "ok", recovering: "warn", unavailable: "bad", loading: "" }[speech] || "warn");
+
+  // Faces
+  const faces = health.faces || "loading";
+  const people = diag.people || [];
+  const reason = (diag.reasons || {}).faces || "";
+  let faceText;
+  if (faces === "ready") faceText = `Ready · ${people.length} known: ${people.join(", ")}`;
+  else if (faces === "empty") faceText = `Ready to enrol · ${reason || "no people yet"}`;
+  else if (faces === "loading") faceText = "Loading…";
+  else faceText = `Disabled · ${reason || "face recognition is off"}`;
+  setStatus($("faceInfo"), faceText, { ready: "ok", empty: "warn", disabled: "bad" }[faces] || "");
+  $("btnEnroll").disabled = !(faces === "ready" || faces === "empty");
+
+  // Calibration
+  const cal = diag.calibration;
+  if (cal) {
+    let calText = cal.source === "measured"
+      ? `Calibrated ${cal.created || ""} · ${cal.points.length} point(s)` +
+        (cal.max_error_m !== null && cal.max_error_m !== undefined ? ` · fit error ≤ ${Number(cal.max_error_m).toFixed(2)} m` : "")
+      : "Default calibration (not measured on this camera)";
+    if (cal.pending && cal.pending.length) {
+      calText += ` · captured: ${cal.pending.map((p) => `${p.real_m} m`).join(", ")} (press Save)`;
+    }
+    setStatus($("calibInfo"), calText, cal.source === "measured" ? "ok" : "warn");
+    const t = cal.target;
+    const hint = t
+      ? `Target: ${t.label} #${t.track_id} · shows ${fmt(t.shown_m, 1, " m")} · raw ${fmt(t.raw_m, 2)}` +
+        (t.clipped ? " · cut off by the picture edge" : "")
+      : "No steady target yet: stand still in view for 2 s.";
+    if ($("calibTarget").textContent !== hint) $("calibTarget").textContent = hint;
+  }
+}
+
+const MAX_LOG = 10;
+
+// Repeated identical events are collapsed into one line with a counter.
 export function logEvent(text, kind = "info") {
+  const log = $("eventLog");
+  const first = log.firstElementChild;
+  const now = new Date().toLocaleTimeString([], { hour12: false });
+  if (first && first.dataset.text === text && first.dataset.kind === kind) {
+    const n = Number(first.dataset.count || "1") + 1;
+    first.dataset.count = String(n);
+    first.querySelector("time").textContent = now;
+    first.querySelector(".count").textContent = `×${n}`;
+    return;
+  }
   const li = document.createElement("li");
   li.dataset.kind = kind;
+  li.dataset.text = text;
+  li.dataset.count = "1";
   const time = document.createElement("time");
-  time.textContent = new Date().toLocaleTimeString([], { hour12: false });
+  time.textContent = now;
   const span = document.createElement("span");
   span.textContent = text;
-  li.append(time, span);
-  const log = $("eventLog");
+  const count = document.createElement("span");
+  count.className = "count";
+  li.append(time, span, count);
   log.prepend(li);
   while (log.children.length > MAX_LOG) log.lastChild.remove();
 }

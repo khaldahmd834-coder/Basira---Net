@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from basira import __version__, rules
+from basira import __version__, calibration as calib
 from basira.commands import parse_source, parse_view_mode
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,9 @@ def detection_to_dict(d: Any) -> Dict[str, Any]:
         "person_name": d.person_name,
         "person_role": d.person_role,
         "face_confidence": d.face_confidence,
+        "spoken_distance_m": getattr(d, "spoken_distance_m", 0.0),
+        "raw_distance_m": getattr(d, "raw_distance_m", 0.0),
+        "clipped": bool(getattr(d, "clipped", False)),
     }
 
 
@@ -145,6 +148,12 @@ class MissionControl:
         self._last_frame_at: float = 0.0
         self._got_frame: bool = False
         self._card_key: Optional[Tuple[str, ...]] = None
+
+        self._priority_id: Optional[int] = None
+        self._last_frame: Optional[np.ndarray] = None
+        self._last_detections: List[Any] = []
+        self._calib_session = calib.CalibrationSession()
+        self._busy_lock = threading.Lock()  # one enrolment at a time
 
         self._jpeg: Optional[bytes] = None
         self._jpeg_seq: int = 0
@@ -286,6 +295,86 @@ class MissionControl:
             self.audio.clear()
         return audio_on
 
+    def test_audio(self) -> Dict[str, Any]:
+        """Play the test sentence and pings (works even while muted)."""
+        if self.audio is None or not hasattr(self.audio, "test_audio"):
+            return {"ok": False, "message": "audio is not ready"}
+        self.audio.test_audio()
+        status = self.audio.status()
+        if status.get("speech") not in ("ready", "speaking"):
+            return {"ok": False, "message": f"speech is {status.get('speech')}; only sonar will play"}
+        return {"ok": True, "message": "Audio test playing"}
+
+    # ----------------------------------------------------------------- faces
+
+    def enroll_face(self, name: Any) -> Dict[str, Any]:
+        """Save the person in front of the camera as NAME. Blocking: off the loop."""
+        from basira.face_engine import EnrollError, person_key
+
+        try:
+            person_key(name)
+        except EnrollError as exc:
+            return {"ok": False, "message": str(exc)}
+        engine = self.engine
+        registry = getattr(engine, "face_registry", None) if engine is not None else None
+        if registry is None or not getattr(registry, "model_ready", False):
+            reason = engine.face_reason() if engine is not None else "models are still loading"
+            return {"ok": False, "message": f"face recognition unavailable: {reason}"}
+        frame, dets = self._last_frame, list(self._last_detections)
+        if frame is None:
+            return {"ok": False, "message": "no camera picture yet"}
+        if not self._busy_lock.acquire(blocking=False):
+            return {"ok": False, "message": "an enrolment is already running"}
+        try:
+            crop = _person_crop(frame, dets, self._priority_id)
+            result = registry.enroll(name, crop)
+            engine.ensure_face_worker()
+            return {"ok": True, "message": f"Enrolled {result['name']} ({result['photos']} photo(s))"}
+        except EnrollError as exc:
+            return {"ok": False, "message": str(exc)}
+        finally:
+            self._busy_lock.release()
+
+    # ----------------------------------------------------------- calibration
+
+    def calibration_capture(self, real_m: float) -> Dict[str, Any]:
+        engine = self.engine
+        if engine is None or not hasattr(engine, "calibration_target"):
+            return {"ok": False, "message": "models are still loading"}
+        target = engine.calibration_target()
+        if target is None:
+            return {"ok": False, "message": "no steady tracked object yet: stand still in view for 2 s"}
+        points = self._calib_session.add(target["raw_m"], real_m)
+        warn = " (box cut off by the picture edge; step back if you can)" if target["clipped"] else ""
+        return {"ok": True, "points": len(points),
+                "message": f"Captured {target['label']} at {real_m:.2f} m "
+                           f"(raw {target['raw_m']:.2f}){warn}"}
+
+    def calibration_save(self) -> Dict[str, Any]:
+        engine = self.engine
+        points = self._calib_session.snapshot()
+        if engine is None:
+            return {"ok": False, "message": "models are still loading"}
+        if not points:
+            return {"ok": False, "message": "capture at least one distance first"}
+        try:
+            cal = calib.Calibration.fit(points)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        calib.save(cal)
+        engine.set_calibration(cal)
+        self._calib_session.clear()
+        err = cal.describe()["max_error_m"]
+        return {"ok": True, "message": f"Calibration saved ({len(points)} point(s), "
+                                       f"largest error {err:.2f} m)"}
+
+    def calibration_reset(self) -> Dict[str, Any]:
+        self._calib_session.clear()
+        calib.delete()
+        if self.engine is not None and hasattr(self.engine, "set_calibration"):
+            self.engine.set_calibration(calib.Calibration())
+        return {"ok": True, "message": "Distance calibration reset to the defaults"}
+
     def describe_scene(self) -> Dict[str, Any]:
         if self.engine is None:
             return {"path_status": "LOADING", "summary": "Models are still loading."}
@@ -352,6 +441,7 @@ class MissionControl:
             return
 
         self._last_seq = seq
+        self._last_frame = frame
         self._last_frame_at = now
         self._got_frame = True
         self._card_key = None
@@ -374,21 +464,21 @@ class MissionControl:
             return
 
         result = engine.process_frame(frame)
+        self._last_detections = result.detections
 
-        target = rules.pick_priority(result.detections)
+        from basira.audio_guidance import alert_for, sticky_priority
+
+        # One target for the alert text, the radar ring and the voice.
+        target = sticky_priority(result.detections, self._priority_id)
+        self._priority_id = target.track_id if target is not None else None
         if not audio_on:
             alert_text = "Audio muted"
         elif target is None:
             alert_text = "Path clear" if result.detections else "No nearby obstacles"
         else:
-            from basira.audio_guidance import format_english_alert
-
-            alert_text = format_english_alert(
-                target.label, target.distance_m, target.velocity_mps,
-                target.angle_deg, target.person_name, target.person_role,
-            )
-        if audio_on and self.audio is not None and result.detections:
-            self.audio.update_detections(result.detections)
+            alert_text = alert_for(target)
+        if audio_on and self.audio is not None and target is not None:
+            self.audio.update_detections(result.detections, priority=target)
 
         scene = engine.describe_scene(result.detections)
 
@@ -434,7 +524,33 @@ class MissionControl:
             "sectors": {"left": 0, "center": 0, "right": 0},
             "priority_track_id": None,
             "health": self.health(),
+            "diagnostics": self._diagnostics(),
         }
+
+    def _diagnostics(self) -> Dict[str, Any]:
+        """Reasons and details behind the health chips."""
+        engine, audio = self.engine, self.audio
+        reasons: Dict[str, str] = {}
+        out: Dict[str, Any] = {"reasons": reasons}
+        if engine is not None:
+            if hasattr(engine, "face_reason"):
+                reasons["faces"] = engine.face_reason()
+            registry = getattr(engine, "face_registry", None)
+            out["people"] = registry.people() if registry is not None and hasattr(registry, "people") else []
+            cal = getattr(engine, "calibration", None)
+            if cal is not None:
+                info = cal.describe()
+                info["pending"] = [{"raw_m": round(x, 2), "real_m": round(y, 2)}
+                                   for x, y in self._calib_session.snapshot()]
+                target = engine.calibration_target() if hasattr(engine, "calibration_target") else None
+                info["target"] = target
+                out["calibration"] = info
+        if audio is not None and hasattr(audio, "details"):
+            details = audio.details()
+            out["audio"] = details
+            if details.get("last_error"):
+                reasons["speech"] = details["last_error"]
+        return out
 
     def _publish_frame(self, display: np.ndarray, telemetry: Dict[str, Any]) -> None:
         ok, buf = cv2.imencode(".jpg", display, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -459,6 +575,22 @@ class MissionControl:
             self._telemetry_seq += 1
             telemetry["seq"] = self._telemetry_seq
             self._telemetry = telemetry
+
+
+def _person_crop(frame: np.ndarray, detections: List[Any], prefer_id: Optional[int]) -> np.ndarray:
+    """The person to enrol: the priority person, else the biggest person box,
+    else the whole picture (the largest face in it is used)."""
+    people = [d for d in detections if getattr(d, "label", "") == "person"]
+    if not people:
+        return frame.copy()
+    chosen = next((d for d in people if d.track_id == prefer_id), None)
+    if chosen is None:
+        chosen = max(people, key=lambda d: (d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1]))
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = chosen.bbox
+    pad_x, pad_y = int((x2 - x1) * 0.2), int((y2 - y1) * 0.1)
+    crop = frame[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)]
+    return crop.copy() if crop.size else frame.copy()
 
 
 def _default_overlay(frame: np.ndarray, result: Any) -> np.ndarray:

@@ -1,5 +1,8 @@
 # Basira-Net v0.3.0: Engineering Report
 
+> **Update (v0.4.0):** risks R1 (distance) and R3 (pyttsx3) are addressed in
+> [DEMO_HARDENING_v0.4.md](DEMO_HARDENING_v0.4.md).
+
 Branch `architecture-overhaul`, based on `main` after PR #1 (v0.2).
 Everything below was checked against the code itself, not against earlier claims.
 

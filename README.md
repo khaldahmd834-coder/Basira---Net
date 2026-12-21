@@ -11,6 +11,8 @@ app.py                 start the server (python app.py --help)
 face_engine.py         rebuild the face cache (python face_engine.py --rebuild)
 basira/                the application package
   rules.py             sector / threat / priority / wording rules (single source of truth)
+  tracking.py          per-track distance filter and hysteresis (stable shown/spoken values)
+  calibration.py       default and on-site distance calibration
   camera_stream.py     threaded capture, hot-swap, frame sequence numbers
   spatial_engine.py    YOLO tracking, depth, distance, velocity, scene summary
   face_engine.py       optional offline face registry + background FaceWorker
@@ -22,7 +24,8 @@ basira/                the application package
 web/                   dashboard (plain HTML/CSS/JS modules, no build, no CDN)
 scripts/prefetch_models.py   download all models once for offline use
 tests/                 automated tests (no webcam or AI libraries needed)
-docs/ENGINEERING_REPORT.md   architecture, audit ledger, demo runbook
+docs/ENGINEERING_REPORT.md   architecture, audit ledger, demo runbook (v0.3)
+docs/DEMO_HARDENING_v0.4.md  distance / audio / faces fixes, demo checklist (v0.4)
 ```
 
 ## Install
@@ -55,7 +58,18 @@ camera the feed shows **NO CAMERA SIGNAL** and a camera can be chosen from the
 page. The chips at the top show exactly what is working (camera, models,
 detector, depth, faces, speech, sonar).
 
-Keyboard: `1` `2` `3` camera / depth / split view, `D` describe scene, `M` mute.
+Keyboard: `1` `2` `3` camera / depth / split view, `D` describe scene, `M` mute,
+`T` test audio, `S` snapshot.
+
+Before a demo, use the **Setup** panel on the page:
+- **Distance calibration**: stand at a measured 1 m, 2 m (and 3 m) mark, press
+  Capture at each, then Save. Saved in `data/calibration.json`; Reset returns
+  to the defaults.
+- **Faces**: type a name and press Enrol person (3–5 times, slightly
+  different angles). The Faces chip and panel say exactly why faces are off,
+  if they are.
+
+Speech uses the Windows voice (SAPI) directly; pyttsx3 is used on other systems.
 
 Standalone tools (moved into the package):
 - `python -m basira.camera_stream` — camera preview only
@@ -73,6 +87,12 @@ Audio: sonar pings use `winsound`, so they play on Windows only; speech
 2. The cache is rebuilt automatically when the photos change. To rebuild by hand:
    ```bash
    python face_engine.py --rebuild
+   ```
+3. Or enrol from the dashboard (Setup → Faces), or from the command line:
+   ```bash
+   python face_engine.py --enroll "Dr Ahmed" --camera 0     # SPACE = capture, Q = done
+   python face_engine.py --enroll "Dr Ahmed" --image photo.jpg
+   python face_engine.py --status                           # what works, and why not
    ```
 `known_faces/`, `data/` and `models/` are excluded from Git.
 

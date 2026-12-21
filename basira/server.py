@@ -9,11 +9,12 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Union
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -116,6 +117,16 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/snapshot")
+    async def api_snapshot() -> Response:
+        """The current picture (with overlay) as a JPEG download."""
+        _, jpg = control.get_jpeg()
+        if jpg is None:
+            raise HTTPException(status_code=404, detail="no picture yet")
+        name = time.strftime("basira-%Y%m%d-%H%M%S.jpg")
+        return Response(jpg, media_type="image/jpeg", headers={
+            "Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
     @app.post("/api/camera", dependencies=same_origin)
     async def api_camera(req: CameraRequest) -> JSONResponse:
         try:
@@ -155,6 +166,19 @@ def create_app(
             result = await asyncio.to_thread(control.switch_source, source)
             notices.append({"kind": "camera", **result})
 
+        def in_background(kind: str, func: Any, *args: Any) -> None:
+            """Run a slow command off the event loop; report the result as a notice."""
+            async def run() -> None:
+                try:
+                    result = await asyncio.to_thread(func, *args)
+                except Exception:
+                    logger.exception("Dashboard command %s failed", kind)
+                    result = {"ok": False, "message": f"{kind} failed (see server console)"}
+                notices.append({"kind": kind, **result})
+            task = asyncio.create_task(run())
+            background.add(task)
+            task.add_done_callback(background.discard)
+
         async def receiver() -> None:
             while True:
                 try:
@@ -180,6 +204,16 @@ def create_app(
                         control.set_audio_enabled(cmd.value)
                     elif cmd.action == "describe_scene":
                         control.describe_scene()
+                    elif cmd.action == "test_audio":
+                        notices.append({"kind": "audio", **control.test_audio()})
+                    elif cmd.action == "enroll_face":
+                        in_background("faces", control.enroll_face, cmd.value)
+                    elif cmd.action == "calibrate_capture":
+                        notices.append({"kind": "calibration", **control.calibration_capture(cmd.value)})
+                    elif cmd.action == "calibrate_save":
+                        in_background("calibration", control.calibration_save)
+                    elif cmd.action == "calibrate_reset":
+                        in_background("calibration", control.calibration_reset)
                 except Exception:
                     logger.exception("Dashboard command %s failed", cmd.action)
                     notices.append({"kind": "error", "message": f"{cmd.action} failed"})

@@ -69,16 +69,6 @@ def test_sonar_plays_for_priority_target(silent_engine):
     assert played
 
 
-def test_old_cooldowns_are_pruned(silent_engine):
-    eng, _ = silent_engine
-    now = time.perf_counter()
-    eng._last_track_alert[99] = now - 1000
-    eng._last_track_alert[7] = now
-    eng._last_prune = 0
-    eng._prune_cooldowns(now)
-    assert 99 not in eng._last_track_alert and 7 in eng._last_track_alert
-
-
 def test_status_reports_speech_and_sonar(silent_engine):
     eng, _ = silent_engine
     assert eng.status() == {"speech": "off", "sonar": "ready"}

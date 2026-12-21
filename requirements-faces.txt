@@ -1,7 +1,8 @@
-# Optional: offline VIP/faculty face recognition (face_engine.py).
+# Optional: offline VIP/faculty face recognition (basira/face_engine.py).
 # Install after requirements.txt:  pip install -r requirements-faces.txt
-# On Windows, insightface builds from source and needs the
-# "Microsoft C++ Build Tools" (Desktop development with C++) installed first.
-# Without these packages the app still runs; face recognition is just off.
-insightface>=0.7.3
+# insightface 2.x installs from a ready-made wheel (no C++ Build Tools needed);
+# checked on Windows 11 with Python 3.13: insightface 2.2 + onnxruntime 1.32.
+# Without these packages the app still runs; the Faces chip says why it is off.
+# Check with:  python face_engine.py --status
+insightface>=2.0
 onnxruntime>=1.16.0

@@ -88,11 +88,14 @@ class FakeAudio:
         self.scenes: List[str] = []
         self.updates = 0
 
-    def update_detections(self, dets) -> None:
+    def update_detections(self, dets, timestamp=None, priority=None) -> None:
         self.updates += 1
 
     def announce_scene(self, text: str) -> None:
         self.scenes.append(text)
+
+    def test_audio(self) -> None:
+        self.scenes.append("test")
 
     def clear(self) -> None:
         self.cleared += 1
