@@ -116,9 +116,46 @@ def location_phrase(sector: str) -> str:
     return "ahead" if sector == "center" else f"on the {sector}"
 
 
+# --- Stability (hysteresis) settings, used by basira.tracking -------------
+
+# Distance shown on screen: 0.1 m steps; from 2.2 it moves to 2.3 only above
+# 2.30 (midpoint 2.25 + margin), so 2.21 / 2.29 m does not flicker.
+DISPLAY_STEP_M: float = 0.1
+DISPLAY_MARGIN_M: float = 0.05
+
+# Distances spoken aloud snap to these levels (metres), with a margin so the
+# voice does not alternate "2 meters" / "3 meters" around 2.5 m.
+SPOKEN_LEVELS_M = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 50.0)
+# Margin past the midpoint between two levels (2 -> 3 m above 2.75 m,
+# 3 -> 2 m below 2.25 m):
+SPOKEN_MARGIN_REL: float = 0.10   # fraction of the distance ...
+SPOKEN_MARGIN_MIN_M: float = 0.15  # ... but at least this much
+
+# An object must cross a sector edge by this many degrees to change sector.
+SECTOR_MARGIN_DEG: float = 2.0
+# Approaching starts below -APPROACH_SPEED_MPS and ends above -this.
+APPROACH_RELEASE_MPS: float = 0.12
+
+
+def nearest_spoken_level(distance_m: float) -> float:
+    return min(SPOKEN_LEVELS_M, key=lambda level: abs(level - distance_m))
+
+
+def speech_distance(det: Any) -> float:
+    """The distance to say for a detection: its stable spoken level."""
+    if isinstance(det, dict):
+        spoken, shown = det.get("spoken_distance_m", 0.0), det.get("distance_m", 0.0)
+    else:
+        spoken, shown = getattr(det, "spoken_distance_m", 0.0), getattr(det, "distance_m", 0.0)
+    spoken = float(spoken or 0.0)
+    return spoken if spoken > 0 else nearest_spoken_level(float(shown))
+
+
 def spoken_distance(distance_m: float) -> str:
+    """Words for a distance; pass the snapped value (SpatialDetection.spoken_distance_m)."""
     if distance_m < 2.0:
-        return f"{distance_m:.1f} meters"
+        value = f"{distance_m:.1f}".rstrip("0").rstrip(".")
+        return "1 meter" if value == "1" else f"{value} meters"
     return f"{int(round(distance_m))} meters"
 
 

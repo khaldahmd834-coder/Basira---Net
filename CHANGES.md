@@ -1,5 +1,19 @@
 # Changes
 
+## v0.4.0: demo hardening (branch `demo-hardening`)
+
+Details, verification and the demo checklist are in
+[docs/DEMO_HARDENING_v0.4.md](docs/DEMO_HARDENING_v0.4.md).
+
+- **Stable distances**: robust depth normalisation; boxes cut off by the picture edge no longer use their height; a per-track filter rejects spikes; the shown value (0.1 m steps) and spoken levels have hysteresis. One value is used by the overlay, table, radar and voice, and one sticky priority target.
+- **On-site distance calibration** in the dashboard (Capture / Save / Reset). The default anchors are unchanged.
+- **Speech keeps working**: the cause was pyttsx3 going silent after its first sentence on a worker thread (reproduced). Windows now uses SAPI directly and asynchronously. Event-based alerts (new, escalation, approaching, moved, closer, reminders). Self-healing voice, mute stops the current sentence, Test audio button.
+- **Faces**: the exact reason is shown when faces are off; `insightface>=2.0` (a ready-made wheel, no Build Tools needed); enrolment from the dashboard and `face_engine.py --enroll/--status`.
+- Snapshot button, Distance chip, a deduplicated event log of spoken alerts.
+- 129 tests (was 80).
+
+**Behaviour changes:** the voice now speaks on events and reminders, not every 3.5 s. Distances show 1 decimal. `track_cooldown_s`, `category_cooldown_s` and `ema_alpha` are still accepted but unused.
+
 ## v0.3.0 — architecture overhaul (branch `architecture-overhaul`)
 
 Full details, the audit ledger and the demo runbook are in

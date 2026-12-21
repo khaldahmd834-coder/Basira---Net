@@ -37,8 +37,8 @@ def test_untracked_boxes_keep_no_history():
     eng = engine_with([PERSON_A, UNTRACKED])
     eng.process_frame(FRAME, timestamp=1.0)
     eng.process_frame(FRAME, timestamp=1.1)
-    assert -1 not in eng._ema_distances and -1 not in eng._track_history
-    assert 5 in eng._ema_distances
+    assert -1 not in eng._tracks
+    assert 5 in eng._tracks
 
 
 def test_stale_tracks_are_pruned():
@@ -46,7 +46,7 @@ def test_stale_tracks_are_pruned():
     eng.process_frame(FRAME, timestamp=1.0)
     eng._run_tracking = lambda frame: []
     eng.process_frame(FRAME, timestamp=10.0)
-    assert not eng._ema_distances and not eng._track_history and not eng._last_seen
+    assert not eng._tracks and not eng._last_seen
 
 
 def test_reset_tracking_clears_state_and_restarts_tracker():
@@ -55,7 +55,7 @@ def test_reset_tracking_clears_state_and_restarts_tracker():
     eng.reset_tracking()
     eng._run_tracking = lambda frame: []
     eng.process_frame(FRAME, timestamp=1.1)
-    assert not eng._ema_distances and eng._tracker_needs_reset
+    assert not eng._tracks and eng._tracker_needs_reset
 
 
 def test_face_matching_never_blocks_the_frame():

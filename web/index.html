@@ -37,6 +37,7 @@
           <button type="button" data-mode="depth" aria-pressed="false">Depth <kbd>2</kbd></button>
           <button type="button" data-mode="split" aria-pressed="false">Split <kbd>3</kbd></button>
         </div>
+        <a class="button-link" href="/api/snapshot" download title="Save the current picture as a JPEG">Snapshot <kbd>S</kbd></a>
       </div>
 
       <div class="viewport">
@@ -82,6 +83,37 @@
         <div class="actions">
           <button type="button" id="btnDescribe" class="primary">Describe scene <kbd>D</kbd></button>
           <button type="button" id="btnAudio" aria-pressed="true">Audio on <kbd>M</kbd></button>
+          <button type="button" id="btnTestAudio">Test audio <kbd>T</kbd></button>
+        </div>
+        <p id="audioInfo" class="tool-status" aria-live="polite">Audio: starting…</p>
+      </section>
+
+      <section class="panel tools-panel" aria-labelledby="toolsTitle">
+        <div class="panel-head"><h2 id="toolsTitle">Setup</h2></div>
+
+        <div class="tool">
+          <h3>Faces</h3>
+          <p id="faceInfo" class="tool-status">Checking face recognition…</p>
+          <form id="enrollForm" class="tool-row" aria-label="Enrol a face">
+            <label class="visually-hidden" for="enrollName">Name of the person in front of the camera</label>
+            <input id="enrollName" placeholder="Name, e.g. Dr Ahmed" autocomplete="off" maxlength="40">
+            <button type="submit" id="btnEnroll">Enrol person</button>
+          </form>
+          <p class="tool-hint">Stand alone, facing the camera, within 2 m. Enrol 3–5 times from slightly different angles.</p>
+        </div>
+
+        <div class="tool">
+          <h3>Distance calibration</h3>
+          <p id="calibInfo" class="tool-status">Default calibration</p>
+          <form id="calibForm" class="tool-row" aria-label="Capture a calibration distance">
+            <label class="visually-hidden" for="calibDistance">Measured distance in metres</label>
+            <input id="calibDistance" type="number" min="0.3" max="20" step="0.1" value="1.0" inputmode="decimal">
+            <span class="unit">m</span>
+            <button type="submit" id="btnCapture">Capture</button>
+            <button type="button" id="btnCalibSave" class="primary">Save</button>
+            <button type="button" id="btnCalibReset">Reset</button>
+          </form>
+          <p id="calibTarget" class="tool-hint">Stand still at a measured distance (e.g. 1 m, then 2 m, then 3 m) and press Capture at each.</p>
         </div>
       </section>
 
@@ -124,7 +156,7 @@
   </main>
 
   <footer class="footbar">
-    <span>Keys: <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> view · <kbd>D</kbd> describe scene · <kbd>M</kbd> mute</span>
+    <span>Keys: <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> view · <kbd>D</kbd> describe scene · <kbd>M</kbd> mute · <kbd>T</kbd> test audio · <kbd>S</kbd> snapshot</span>
     <span id="versionText"></span>
   </footer>
 </body>

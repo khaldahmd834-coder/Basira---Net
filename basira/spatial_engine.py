@@ -4,6 +4,13 @@ Combines YOLOv8n object tracking, Depth-Anything-V2-Small monocular depth
 estimation, reference-height metric calibration, per-track approach velocity,
 and horizontal FOV polar angle projection.
 
+Distances, in three layers:
+  raw        per frame, from depth + box height (noisy; kept for diagnostics)
+  filtered   per track, basira.tracking (spike rejection + smoothing)
+  shown      SpatialDetection.distance_m (0.1 m steps with hysteresis) and
+             spoken_distance_m (1.5 / 2 / 3 m ... levels with hysteresis);
+             the overlay, table, radar, alerts and voice all use these.
+
 Standalone window (no web UI):  python -m basira.spatial_engine
 """
 
@@ -20,7 +27,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import cv2
 import numpy as np
 
-from basira import paths, rules
+from basira import calibration as calib, paths, rules, tracking
 
 try:
     import supervision as sv
@@ -40,14 +47,19 @@ logger = logging.getLogger(__name__)
 # track has not been seen for this long, so memory does not grow forever.
 TRACK_RETENTION_S = 5.0
 
-# 2-point linear distance calibration anchors: (pre_scaled_m, real_distance_m)
-# An uncalibrated estimate of 1.00 m maps to 0.50 m real and 2.00 m maps to
-# 1.50 m real. Above 1.00 m this is "estimate - 0.50 m"; below it the estimate
-# is scaled down proportionally towards 0 (see _estimate_distance_m).
-# KNOWN ISSUE: measured on the exhibition camera, a person at 1 m reads
-# ~1.8 m and at 2 m reads ~3.0 m. See docs/ENGINEERING_REPORT.md (R1).
-CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = (1.00, 0.50)
-CALIBRATION_ANCHOR_FAR: Tuple[float, float] = (2.00, 1.50)
+# Default distance calibration (raw estimate -> metres): raw 1.00 -> 0.50 m,
+# raw 2.00 -> 1.50 m, proportional below 1.00. These are the original
+# anchors, kept unchanged. They were not measured on the exhibition camera,
+# so calibrate on site from the dashboard (Distance calibration panel); a
+# saved calibration in data/calibration.json replaces them. See basira.calibration.
+CALIBRATION_ANCHOR_NEAR: Tuple[float, float] = calib.DEFAULT_ANCHOR_NEAR
+CALIBRATION_ANCHOR_FAR: Tuple[float, float] = calib.DEFAULT_ANCHOR_FAR
+
+# A box edge this close (px) to the top/bottom of the picture means the
+# object is cut off, so its height in pixels says nothing about distance.
+EDGE_MARGIN_PX = 3
+# Raw samples kept per track for calibration captures.
+CALIBRATION_WINDOW = 45
 
 # Approximate real-world heights (meters) for common COCO classes used to
 # calibrate relative monocular depth into metric distances.
@@ -84,15 +96,18 @@ class SpatialDetection:
     label: str
     confidence: float
     bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
-    distance_m: float
-    velocity_mps: float  # delta_d / delta_t (negative = approaching)
-    angle_deg: float  # -fov/2 (left) to +fov/2 (right)
+    distance_m: float  # stable shown distance (0.1 m steps, hysteresis)
+    velocity_mps: float  # filtered, negative = approaching
+    angle_deg: float  # -fov/2 (left) to +fov/2 (right), smoothed
     sector: str = "center"
     motion_intent: str = "STEADY"
     threat: str = "low"  # "high" | "near" | "low" (see rules.threat_level)
     person_name: str = ""
     person_role: str = ""
     face_confidence: float = 0.0
+    spoken_distance_m: float = 0.0  # level the voice says (0 = use distance_m)
+    raw_distance_m: float = 0.0     # this frame's unfiltered estimate (diagnostics)
+    clipped: bool = False           # box cut off by the picture's top/bottom edge
 
 
 @dataclass
@@ -121,7 +136,8 @@ class SpatialEngine:
         default_depth_scale: float = 2.5,
         cal_anchor_near: Tuple[float, float] = CALIBRATION_ANCHOR_NEAR,
         cal_anchor_far: Tuple[float, float] = CALIBRATION_ANCHOR_FAR,
-        ema_alpha: float = 0.30,
+        ema_alpha: float = 0.30,  # unused since v0.4 (see basira.tracking); kept for callers
+        calibration: Optional[calib.Calibration] = None,
         max_face_dist_m: float = 3.5,
         face_interval_s: float = 1.5,
         face_registry: Optional[Any] = None,
@@ -142,19 +158,21 @@ class SpatialEngine:
         self.cpu_threads = max(1, int(cpu_threads))
         self.history_len = max(2, int(history_len))
         self._depth_scale = float(default_depth_scale)
-        x1, y1 = cal_anchor_near
-        x2, y2 = cal_anchor_far
-        self._cal_near_x = float(x1)
-        self._cal_near_y = float(y1)
-        self.cal_a = (y2 - y1) / max(1e-6, (x2 - x1))
-        self.cal_b = y1 - self.cal_a * x1
+        if calibration is not None:
+            self.calibration = calibration
+        elif (tuple(cal_anchor_near), tuple(cal_anchor_far)) != (CALIBRATION_ANCHOR_NEAR, CALIBRATION_ANCHOR_FAR):
+            self.calibration = calib.Calibration.from_anchors(cal_anchor_near, cal_anchor_far)
+        elif load_models:
+            self.calibration = calib.load()   # saved on-site calibration, if any
+        else:
+            self.calibration = calib.Calibration()
         self.ema_alpha = float(np.clip(ema_alpha, 0.05, 1.0))
 
-        self._track_history: Dict[int, Deque[Tuple[float, float]]] = defaultdict(
-            lambda: deque(maxlen=self.history_len)
-        )
-        self._ema_distances: Dict[int, float] = {}
+        self._tracks: Dict[int, tracking.TrackState] = {}
         self._last_seen: Dict[int, float] = {}
+        # Depth normalisation bounds, smoothed over time (see _normalise_depth).
+        self._depth_lo: Optional[float] = None
+        self._depth_hi: Optional[float] = None
         self.max_face_dist_m = float(max_face_dist_m)
         self.face_interval_s = float(face_interval_s)
         self._face_cache: Dict[int, Tuple[float, str, str, float]] = {}
@@ -167,6 +185,7 @@ class SpatialEngine:
         # Set from another thread (camera switch); consumed at the start of
         # the next process_frame() call on the pipeline thread.
         self._reset_requested = False
+        self._reset_requested_soft = False
         self._tracker_needs_reset = False
 
         self._face_registry = face_registry
@@ -275,8 +294,54 @@ class SpatialEngine:
             "detector": "ready" if self._yolo is not None else "unavailable",
             "depth": "ready" if self._depth_model is not None else "fallback",
             "faces": faces,
+            "distance": "calibrated" if self.calibration.source == "measured" else "default",
             "device": self._device,
         }
+
+    def face_reason(self) -> str:
+        """Why faces are not 'ready', in plain words ("" when they are)."""
+        reg = self._face_registry
+        if reg is None:
+            return "face recognition is turned off"
+        return str(getattr(reg, "reason", "") or "")
+
+    @property
+    def face_registry(self) -> Any:
+        return self._face_registry
+
+    def ensure_face_worker(self) -> None:
+        """Start matching once the registry has people (e.g. after enrolment)."""
+        if self._face_worker is None and self._face_registry is not None and getattr(
+            self._face_registry, "known_status", "disabled"
+        ) == "ready":
+            from basira.face_engine import FaceWorker
+
+            self._face_worker = FaceWorker(self._face_registry)
+
+    # ------------------------------------------------------------ calibration
+
+    def set_calibration(self, cal: calib.Calibration) -> None:
+        """Swap the distance calibration (thread-safe: one attribute write)."""
+        self.calibration = cal
+        # Shown values restart from the new scale instead of creeping over.
+        self._reset_requested_soft = True
+
+    def calibration_target(self) -> Optional[Dict[str, Any]]:
+        """The object a calibration capture would use: the tracked person
+        nearest the image centre (else any tracked object), with the median of
+        its recent raw distances. None until a track has enough samples."""
+        candidates = []
+        for det in list(self._last_detections):
+            state = self._tracks.get(det.track_id)
+            if det.track_id < 0 or state is None or state.raw_median is None:
+                continue
+            candidates.append((det.label != "person", abs(det.angle_deg), det, state))
+        if not candidates:
+            return None
+        _, _, det, state = min(candidates, key=lambda c: (c[0], c[1]))
+        return {"track_id": det.track_id, "label": det.label, "raw_m": state.raw_median,
+                "samples": state.raw_samples, "clipped": det.clipped,
+                "shown_m": det.distance_m}
 
     def reset_tracking(self) -> None:
         """Forget all tracks (call after switching camera). Thread-safe."""
@@ -292,9 +357,9 @@ class SpatialEngine:
         if not self._reset_requested:
             return
         self._reset_requested = False
-        self._track_history.clear()
-        self._ema_distances.clear()
+        self._tracks.clear()
         self._last_seen.clear()
+        self._depth_lo = self._depth_hi = None
         self._face_cache.clear()
         self._face_pending.clear()
         self._cached_depth_norm = None
@@ -320,6 +385,11 @@ class SpatialEngine:
         h, w = frame.shape[:2]
 
         self._apply_pending_reset()
+        if self._reset_requested_soft:
+            self._reset_requested_soft = False
+            for state in self._tracks.values():
+                state.display.level = None
+                state.spoken.level = None
         self._collect_face_results(now)
 
         run_depth = (
@@ -343,7 +413,7 @@ class SpatialEngine:
         self._frame_count += 1
 
         raw_tracks = self._run_tracking(frame)
-        self._update_depth_scale(raw_tracks, depth_norm, w)
+        self._update_depth_scale(raw_tracks, depth_norm, w, h)
 
         detections: List[SpatialDetection] = []
         for track in raw_tracks:
@@ -355,27 +425,30 @@ class SpatialEngine:
             # different objects would share it from frame to frame.
             is_tracked = track_id >= 0
 
-            raw_distance_m = self._estimate_distance_m(
-                label=label,
-                bbox=(x1, y1, x2, y2),
-                depth_norm=depth_norm,
-                frame_width=w,
+            raw_uncal, clipped = self._estimate_raw_distance(
+                label, (x1, y1, x2, y2), depth_norm, w, h
             )
+            raw_angle = self._project_angle_deg(x1, x2, w)
             if is_tracked:
                 self._last_seen[track_id] = now
-                distance_m = self._smooth_distance(track_id, raw_distance_m)
-                velocity_mps = self._compute_velocity_mps(track_id, now, distance_m)
+                state = self._tracks.get(track_id)
+                if state is None:
+                    state = self._tracks[track_id] = tracking.TrackState(
+                        recent_raw=deque(maxlen=CALIBRATION_WINDOW))
+                reading = tracking.stabilise(state, raw_uncal, raw_angle, now,
+                                             self.calibration.apply)
+                state.recent_raw.append(raw_uncal)
+                if len(state.recent_raw) >= 10:
+                    state.raw_median = float(np.median(state.recent_raw))
+                    state.raw_samples = len(state.recent_raw)
                 person_name, person_role, face_conf = self._recognize_person(
-                    frame, track_id, label, (x1, y1, x2, y2), distance_m, now
+                    frame, track_id, label, (x1, y1, x2, y2), reading.estimate_m, now
                 )
             else:
-                distance_m = raw_distance_m
-                velocity_mps = 0.0
+                reading = tracking.instant_reading(raw_uncal, raw_angle, self.calibration.apply)
                 person_name, person_role, face_conf = "", "", 0.0
 
-            angle_deg = self._project_angle_deg(x1, x2, w)
-            sector = rules.classify_sector(angle_deg)
-
+            distance_m = reading.display_m
             detections.append(
                 SpatialDetection(
                     track_id=track_id,
@@ -383,14 +456,17 @@ class SpatialEngine:
                     confidence=track["confidence"],
                     bbox=(x1, y1, x2, y2),
                     distance_m=distance_m,
-                    velocity_mps=velocity_mps,
-                    angle_deg=angle_deg,
-                    sector=sector,
-                    motion_intent=rules.motion_intent(velocity_mps),
-                    threat=rules.threat_level(sector, distance_m, velocity_mps),
+                    velocity_mps=reading.velocity_mps,
+                    angle_deg=reading.angle_deg,
+                    sector=reading.sector,
+                    motion_intent=reading.motion,
+                    threat=rules.threat_level(reading.sector, distance_m, reading.velocity_mps),
                     person_name=person_name,
                     person_role=person_role,
                     face_confidence=face_conf,
+                    spoken_distance_m=reading.spoken_m,
+                    raw_distance_m=round(self.calibration.apply(raw_uncal), 2),
+                    clipped=clipped,
                 )
             )
         self._last_detections = detections
@@ -502,11 +578,27 @@ class SpatialEngine:
         ).squeeze()
 
         depth_np = depth_resized.cpu().numpy().astype(np.float32)
-        d_min = float(np.min(depth_np))
-        d_max = float(np.max(depth_np))
-        if d_max - d_min < 1e-6:
-            return np.full((h, w), 0.5, dtype=np.float32)
-        return (depth_np - d_min) / (d_max - d_min)
+        return self._normalise_depth(depth_np)
+
+    def _normalise_depth(self, depth_np: np.ndarray) -> np.ndarray:
+        """Scale relative depth to [0, 1] with bounds that change slowly.
+
+        v0.3 used this frame's min and max, so a bright window or a hand near
+        the lens re-scaled every object's depth in that frame: a person
+        standing still jumped by metres. Robust percentiles, smoothed over
+        time, keep an unchanged object at an unchanged value.
+        """
+        sample = depth_np[::4, ::4]
+        lo, hi = (float(v) for v in np.percentile(sample, [2.0, 98.0]))
+        if self._depth_lo is None or self._depth_hi is None:
+            self._depth_lo, self._depth_hi = lo, hi
+        else:
+            self._depth_lo += 0.15 * (lo - self._depth_lo)
+            self._depth_hi += 0.15 * (hi - self._depth_hi)
+        span = self._depth_hi - self._depth_lo
+        if span < 1e-6:
+            return np.full(depth_np.shape, 0.5, dtype=np.float32)
+        return np.clip((depth_np - self._depth_lo) / span, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
     def _colorize_depth(
@@ -528,8 +620,13 @@ class SpatialEngine:
         tracks: List[Dict[str, Any]],
         depth_norm: np.ndarray,
         frame_width: int,
+        frame_height: int = 0,
     ) -> None:
-        """Calibrate depth_scale = distance_m * depth_norm using known object heights."""
+        """Calibrate depth_scale = distance_m * depth_norm using known object heights.
+
+        Only boxes that are fully in view count: a person cut off at the
+        top or bottom has a short box, which would read as "far away".
+        """
         focal_px = self._focal_length_px(frame_width)
         scale_samples: List[float] = []
 
@@ -540,6 +637,8 @@ class SpatialEngine:
                 continue
 
             x1, y1, x2, y2 = track["bbox"]
+            if frame_height and self._is_clipped((x1, y1, x2, y2), frame_height):
+                continue
             box_h = max(1, y2 - y1)
             d_ref = (real_h * focal_px) / box_h
             roi_depth = self._roi_median_depth(depth_norm, (x1, y1, x2, y2))
@@ -548,8 +647,8 @@ class SpatialEngine:
 
         if scale_samples:
             median_scale = float(np.median(scale_samples))
-            # Smoothly adapt scale to avoid frame-to-frame jitter
-            self._depth_scale = 0.7 * self._depth_scale + 0.3 * median_scale
+            # Adapt slowly: the scale affects every object at once.
+            self._depth_scale = 0.9 * self._depth_scale + 0.1 * median_scale
 
     @staticmethod
     def _roi_median_depth(
@@ -565,30 +664,47 @@ class SpatialEngine:
             return 0.5
         return float(np.median(roi))
 
+    @staticmethod
+    def _is_clipped(bbox: Tuple[int, int, int, int], frame_height: int) -> bool:
+        return bbox[1] <= EDGE_MARGIN_PX or bbox[3] >= frame_height - EDGE_MARGIN_PX
+
+    def _estimate_raw_distance(
+        self,
+        label: str,
+        bbox: Tuple[int, int, int, int],
+        depth_norm: np.ndarray,
+        frame_width: int,
+        frame_height: int,
+    ) -> Tuple[float, bool]:
+        """(uncalibrated distance, box cut off by the picture edge)."""
+        roi_depth = max(0.05, self._roi_median_depth(depth_norm, bbox))
+        depth_dist = self._depth_scale / roi_depth
+        clipped = self._is_clipped(bbox, frame_height)
+
+        real_h = REFERENCE_HEIGHTS_M.get(label)
+        if real_h is not None and not clipped:
+            box_h = max(1, bbox[3] - bbox[1])
+            pinhole_dist = (real_h * self._focal_length_px(frame_width)) / box_h
+            distance = 0.6 * depth_dist + 0.4 * pinhole_dist
+        else:
+            # Cut-off box: its pixel height would overstate the distance
+            # (at 1-2 m a standing person does not fit in the picture).
+            distance = depth_dist
+        return float(np.clip(distance, 0.05, 60.0)), clipped
+
     def _estimate_distance_m(
         self,
         label: str,
         bbox: Tuple[int, int, int, int],
         depth_norm: np.ndarray,
         frame_width: int,
+        frame_height: int = 0,
     ) -> float:
-        roi_depth = max(0.05, self._roi_median_depth(depth_norm, bbox))
-        depth_dist = self._depth_scale / roi_depth
-
-        real_h = REFERENCE_HEIGHTS_M.get(label)
-        if real_h is not None:
-            box_h = max(1, bbox[3] - bbox[1])
-            pinhole_dist = (real_h * self._focal_length_px(frame_width)) / box_h
-            distance_m = 0.6 * depth_dist + 0.4 * pinhole_dist
-        else:
-            distance_m = depth_dist
-
-        if distance_m <= self._cal_near_x:
-            # Gentle proportional lower segment from (0, 0) to (near_x, near_y)
-            calibrated = distance_m * (self._cal_near_y / max(1e-6, self._cal_near_x))
-        else:
-            calibrated = self.cal_a * distance_m + self.cal_b
-        return round(float(np.clip(calibrated, 0.10, 50.0)), 2)
+        """One frame's calibrated distance, without any smoothing."""
+        raw, _ = self._estimate_raw_distance(
+            label, bbox, depth_norm, frame_width, frame_height or depth_norm.shape[0]
+        )
+        return round(self.calibration.apply(raw), 2)
 
     def _prune_stale_tracks(self, now: float) -> None:
         """Forget smoothing, velocity and face data of tracks that are gone."""
@@ -596,37 +712,9 @@ class SpatialEngine:
         stale = [tid for tid, seen in self._last_seen.items() if seen < cutoff]
         for tid in stale:
             self._last_seen.pop(tid, None)
-            self._track_history.pop(tid, None)
-            self._ema_distances.pop(tid, None)
+            self._tracks.pop(tid, None)
             self._face_cache.pop(tid, None)
             self._face_pending.discard(tid)
-
-    def _smooth_distance(self, track_id: int, raw_distance_m: float) -> float:
-        """Apply per-track EMA smoothing to suppress frame-to-frame depth jitter."""
-        prev = self._ema_distances.get(track_id)
-        if prev is None:
-            smoothed = raw_distance_m
-        else:
-            smoothed = self.ema_alpha * raw_distance_m + (1.0 - self.ema_alpha) * prev
-        self._ema_distances[track_id] = smoothed
-        return round(smoothed, 2)
-
-    def _compute_velocity_mps(
-        self, track_id: int, timestamp: float, distance_m: float
-    ) -> float:
-        history = self._track_history[track_id]
-        history.append((timestamp, distance_m))
-        if len(history) < 2:
-            return 0.0
-
-        t_prev, d_prev = history[0]
-        dt = timestamp - t_prev
-        if dt <= 1e-3:
-            return 0.0
-        vel = (distance_m - d_prev) / dt
-        if abs(vel) < 0.08:
-            return 0.0
-        return round(vel, 2)
 
     def _recognize_person(
         self,
@@ -706,7 +794,7 @@ class SpatialEngine:
             summary = "Path clear. No objects detected."
         else:
             items = ", ".join(f"{cnt} {lbl}" for lbl, cnt in counts_by_label.items())
-            dist_str = rules.spoken_distance(priority_det.distance_m)
+            dist_str = rules.spoken_distance(rules.speech_distance(priority_det))
             loc = rules.location_phrase(priority_det.sector)
             target_desc = rules.subject_name(
                 priority_det.label, priority_det.person_name, priority_det.person_role
@@ -778,7 +866,7 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
         tracker_ids = np.array([d.track_id for d in result.detections], dtype=int)
         labels = [
             f"ID:{d.track_id} {_overlay_subject(d)}"
-            f" | {d.distance_m:.2f}m | {d.angle_deg:+.1f}deg | {d.velocity_mps:+.2f}m/s"
+            f" | {d.distance_m:.1f}m | {d.angle_deg:+.0f}deg | {d.velocity_mps:+.1f}m/s"
             for d in result.detections
         ]
         sv_dets = sv.Detections(xyxy=xyxy, class_id=class_ids, tracker_id=tracker_ids)
@@ -798,8 +886,8 @@ def draw_debug_overlay(frame: np.ndarray, result: SpatialResult) -> np.ndarray:
 
         header = (
             f"ID:{det.track_id} {_overlay_subject(det)} | "
-            f"{det.distance_m:.2f}m | {det.angle_deg:+.1f}deg | "
-            f"{det.velocity_mps:+.2f}m/s"
+            f"{det.distance_m:.1f}m | {det.angle_deg:+.0f}deg | "
+            f"{det.velocity_mps:+.1f}m/s"
         )
         (tw, th), baseline = cv2.getTextSize(header, font, scale, thickness)
         pad_x, pad_y = 6, 4

@@ -25,7 +25,7 @@ class CommandError(ValueError):
 
 @dataclass(frozen=True)
 class Command:
-    action: str  # "switch_source" | "set_view_mode" | "toggle_audio" | "describe_scene"
+    action: str  # see ACTIONS
     value: Any = None
 
 
@@ -67,6 +67,36 @@ def parse_enabled(raw: Any) -> bool:
     raise CommandError("'enabled' must be true or false")
 
 
+MIN_CALIBRATION_M = 0.3
+MAX_CALIBRATION_M = 20.0
+
+
+def parse_distance(raw: Any) -> float:
+    """A measured distance in metres for a calibration capture."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise CommandError("distance must be a number of metres")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise CommandError("distance must be a number of metres") from None
+    if not MIN_CALIBRATION_M <= value <= MAX_CALIBRATION_M:
+        raise CommandError(f"distance must be between {MIN_CALIBRATION_M} and {MAX_CALIBRATION_M} m")
+    return round(value, 3)
+
+
+def parse_name(raw: Any) -> str:
+    """A person's name for face enrolment (validated again by the face engine)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise CommandError("enter the person's name first")
+    if len(raw) > 80:
+        raise CommandError("name is too long")
+    return " ".join(raw.split())
+
+
+# Actions without arguments.
+SIMPLE_ACTIONS = ("describe_scene", "test_audio", "calibrate_save", "calibrate_reset")
+
+
 def parse_command(raw_text: str) -> Command:
     """Parse one WebSocket text message into a validated Command."""
     if len(raw_text.encode("utf-8", errors="replace")) > MAX_MESSAGE_BYTES:
@@ -85,6 +115,10 @@ def parse_command(raw_text: str) -> Command:
         return Command(action, parse_view_mode(msg.get("mode")))
     if action == "toggle_audio":
         return Command(action, parse_enabled(msg.get("enabled")))
-    if action == "describe_scene":
+    if action == "enroll_face":
+        return Command(action, parse_name(msg.get("name")))
+    if action == "calibrate_capture":
+        return Command(action, parse_distance(msg.get("distance_m")))
+    if action in SIMPLE_ACTIONS:
         return Command(action)
     raise CommandError(f"unknown action: {str(action)[:40]!r}")

@@ -7,7 +7,8 @@ import { logEvent, renderConnection, renderOverlay, renderTelemetry } from "./re
 const $ = (id) => document.getElementById(id);
 
 const radar = new Radar($("radar"));
-let lastAlert = "";
+let lastSpokenCount = null;
+let lastPriority = null;
 let lastHealth = {};
 let wasDisconnected = false;
 
@@ -24,6 +25,9 @@ const HEALTH_EVENTS = {
   "camera:live": ["Camera signal live", "system"],
   "camera:no_signal": ["Camera signal lost", "error"],
   "speech:unavailable": ["No speech voice available; sonar only", "error"],
+  "speech:recovering": ["Voice got stuck; restarting it", "error"],
+  "faces:ready": ["Face recognition ready", "system"],
+  "distance:calibrated": ["Distance calibration applied", "system"],
 };
 
 function noteHealthChanges(health) {
@@ -41,16 +45,30 @@ function onMessage(t) {
   radar.update(t.detections, t.priority_track_id);
   noteHealthChanges(t.health || {});
 
-  if (t.latest_alert && t.latest_alert !== lastAlert) {
-    lastAlert = t.latest_alert;
+  // Log what was actually SPOKEN (not every frame's wording), so the log
+  // shows real events; when speech is off, log only a change of target.
+  const audio = (t.diagnostics || {}).audio || {};
+  if (audio.spoken_count !== undefined) {
+    if (lastSpokenCount !== null && audio.spoken_count > lastSpokenCount && audio.last_spoken) {
+      logEvent(`🔊 ${audio.last_spoken}`, "alert");
+    }
+    lastSpokenCount = audio.spoken_count;
+  }
+  const speaking = ["ready", "speaking"].includes((t.health || {}).speech) && t.audio_enabled;
+  if (!speaking && t.priority_track_id !== lastPriority && t.priority_track_id !== null && t.latest_alert) {
     logEvent(t.latest_alert, "alert");
   }
+  lastPriority = t.priority_track_id;
+
   for (const notice of t.notices || []) {
     if (notice.kind === "camera") {
       logEvent(notice.ok ? `Switched to ${notice.source_label}` : notice.error || "Camera switch failed",
         notice.ok ? "system" : "error");
     } else if (notice.kind === "error") {
       logEvent(`Command refused: ${notice.message}`, "error");
+    } else if (["audio", "faces", "calibration"].includes(notice.kind)) {
+      logEvent(notice.message || `${notice.kind} done`, notice.ok ? "system" : "error");
+      if (notice.kind === "faces") $("btnEnroll").textContent = "Enrol person";
     }
   }
 }
@@ -93,6 +111,36 @@ function toggleAudio() {
   send({ action: "toggle_audio", enabled: !on });
 }
 
+function testAudio() {
+  send({ action: "test_audio" });
+}
+
+function snapshot() {
+  const a = document.createElement("a");
+  a.href = "/api/snapshot";
+  a.download = "";
+  a.click();
+}
+
+$("enrollForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const name = $("enrollName").value.trim();
+  if (!name) {
+    logEvent("Type the person's name first", "error");
+    $("enrollName").focus();
+    return;
+  }
+  $("btnEnroll").textContent = "Enrolling…";
+  send({ action: "enroll_face", name });
+});
+$("calibForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  send({ action: "calibrate_capture", distance_m: $("calibDistance").value });
+});
+$("btnCalibSave").addEventListener("click", () => send({ action: "calibrate_save" }));
+$("btnCalibReset").addEventListener("click", () => send({ action: "calibrate_reset" }));
+$("btnTestAudio").addEventListener("click", testAudio);
+
 function describeScene() {
   send({ action: "describe_scene" });
   logEvent("Scene description requested", "system");
@@ -122,6 +170,8 @@ document.addEventListener("keydown", (ev) => {
     3: () => setMode("split"),
     d: describeScene,
     m: toggleAudio,
+    t: testAudio,
+    s: snapshot,
   };
   if (actions[key]) {
     ev.preventDefault();

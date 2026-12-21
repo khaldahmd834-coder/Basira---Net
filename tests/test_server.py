@@ -198,3 +198,82 @@ def test_video_feed_and_static_assets_served():
         for asset in ("/static/css/app.css", "/static/js/app.js", "/static/js/radar.js",
                       "/static/js/render.js", "/static/js/connection.js"):
             assert client.get(asset).status_code == 200, asset
+
+
+# ---------------------------------------------------------------- v0.4 commands
+
+def spatial_engine_with_person():
+    from basira.spatial_engine import SpatialEngine
+
+    eng = SpatialEngine(load_models=False, enable_faces=False)
+    eng._run_tracking = lambda frame: [{"track_id": 7, "label": "person", "confidence": 0.9,
+                                        "bbox": (60, 20, 100, 110)}]
+    return eng
+
+
+def test_calibration_capture_save_and_reset(tmp_path, monkeypatch):
+    from basira import calibration as calib
+
+    monkeypatch.setattr(calib, "CALIBRATION_PATH", tmp_path / "calibration.json")
+    engine = spatial_engine_with_person()
+    app, control, _, _, _ = build(engine=engine)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers=SAME_ORIGIN) as ws:
+            receive_until(ws, lambda m: (m.get("diagnostics", {}).get("calibration") or {}).get("target"))
+            ws.send_text(json.dumps({"action": "calibrate_capture", "distance_m": 1.0}))
+            note = receive_until(ws, lambda m: any(n["kind"] == "calibration" for n in m.get("notices", [])))
+            assert note["notices"][0]["ok"], note["notices"]
+            ws.send_text(json.dumps({"action": "calibrate_save"}))
+            saved = receive_until(ws, lambda m: any(n["kind"] == "calibration" for n in m.get("notices", [])))
+            assert saved["notices"][0]["ok"], saved["notices"]
+            assert (tmp_path / "calibration.json").exists()
+            assert receive_until(ws, lambda m: m["health"].get("distance") == "calibrated")
+            ws.send_text(json.dumps({"action": "calibrate_reset"}))
+            assert receive_until(ws, lambda m: m["health"].get("distance") == "default")
+            assert not (tmp_path / "calibration.json").exists()
+
+
+def test_enroll_without_face_support_explains_why():
+    app, control, _, _, _ = build(engine=spatial_engine_with_person())
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers=SAME_ORIGIN) as ws:
+            receive_until(ws, lambda m: m["health"].get("models") in ("ready", "degraded"))
+            ws.send_text(json.dumps({"action": "enroll_face", "name": "Dr Ahmed"}))
+            msg = receive_until(ws, lambda m: any(n["kind"] == "faces" for n in m.get("notices", [])))
+            notice = msg["notices"][0]
+            assert not notice["ok"] and "unavailable" in notice["message"]
+            ws.send_text(json.dumps({"action": "enroll_face", "name": "../x"}))
+            msg = receive_until(ws, lambda m: any(n["kind"] == "faces" for n in m.get("notices", [])))
+            assert not msg["notices"][0]["ok"]
+
+
+def test_test_audio_reports_back():
+    app, control, _, _, _ = build()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers=SAME_ORIGIN) as ws:
+            receive_until(ws, lambda m: m["health"].get("speech") == "ready")
+            ws.send_text(json.dumps({"action": "test_audio"}))
+            msg = receive_until(ws, lambda m: any(n["kind"] == "audio" for n in m.get("notices", [])))
+            assert "message" in msg["notices"][0]
+
+
+def test_snapshot_download():
+    app, control, _, _, _ = build()
+    with TestClient(app) as client:
+        assert wait_until(lambda: control.get_jpeg()[1] is not None)
+        resp = client.get("/api/snapshot")
+        assert resp.status_code == 200 and resp.headers["content-type"] == "image/jpeg"
+        assert "attachment" in resp.headers["content-disposition"]
+
+
+def test_alert_and_voice_share_one_priority_target():
+    engine = FakeEngine()
+    engine.detections = [make_detection(1, "chair", distance=2.0, angle=-20),
+                         make_detection(2, "person", distance=1.9, angle=20)]
+    app, control, _, _, audio = build(engine=engine)
+    seen = []
+    audio.update_detections = lambda dets, timestamp=None, priority=None: seen.append(priority.track_id)
+    with TestClient(app):
+        assert wait_until(lambda: control.get_telemetry()["priority_track_id"] == 2)
+        tel = control.get_telemetry()
+        assert "from the right" in tel["latest_alert"] and seen and set(seen) == {2}
