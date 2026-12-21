@@ -1,4 +1,7 @@
-"""Thread-safe 720p/60Hz video capture stream for Basira-Net."""
+"""Thread-safe 720p video capture with hot-swappable sources.
+
+Run a standalone preview with:  python -m basira.camera_stream
+"""
 
 from __future__ import annotations
 
@@ -15,6 +18,9 @@ import numpy as np
 SourceType = Union[int, str]
 
 logger = logging.getLogger(__name__)
+
+# How long opening or reading a network stream may block (milliseconds).
+NETWORK_TIMEOUT_MS = 5000
 
 
 def default_source_label(source: SourceType) -> str:
@@ -52,9 +58,10 @@ def _normalize_sources(
 class VideoStream(threading.Thread):
     """Background-threaded, thread-safe camera reader with hot-swap support.
 
-    Continuously grabs the latest frame from the active capture device so
-    downstream computer-vision pipelines always read fresh frames without
-    buffer lag.
+    Continuously grabs the latest frame from the active capture device.
+    Every new frame gets a sequence number, so consumers can wait for a frame
+    they have not processed yet (read_latest) instead of re-processing the
+    same picture.
     """
 
     def __init__(
@@ -84,12 +91,14 @@ class VideoStream(threading.Thread):
 
         self._cap_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._state_lock)
         self._stop_event = threading.Event()
 
         self._cap: Optional[cv2.VideoCapture] = None
         self._active_source: Optional[SourceType] = None
         self._ok: bool = False
         self._frame: Optional[np.ndarray] = None
+        self._frame_seq: int = 0
         self._timestamps: deque[float] = deque(maxlen=max(2, fps_window))
 
         if not self._open_first_available(self._sources):
@@ -151,10 +160,12 @@ class VideoStream(threading.Thread):
 
             if cap_read_ok and frame is not None:
                 now = time.perf_counter()
-                with self._state_lock:
+                with self._frame_cond:
                     self._ok = True
                     self._frame = frame
+                    self._frame_seq += 1
                     self._timestamps.append(now)
+                    self._frame_cond.notify_all()
             else:
                 with self._state_lock:
                     self._ok = False
@@ -168,10 +179,34 @@ class VideoStream(threading.Thread):
                 return False, None
             return True, self._frame.copy()
 
+    def read_latest(
+        self, after_seq: int, timeout: float = 0.1
+    ) -> Tuple[int, Optional[np.ndarray]]:
+        """Wait up to timeout for a frame newer than after_seq.
+
+        Returns (seq, frame_copy), or (after_seq, None) when no new frame
+        arrived in time.
+        """
+        with self._frame_cond:
+            got = self._frame_cond.wait_for(
+                lambda: self._ok
+                and self._frame is not None
+                and self._frame_seq != after_seq,
+                timeout=timeout,
+            )
+            if not got or self._frame is None:
+                return after_seq, None
+            return self._frame_seq, self._frame.copy()
+
     def switch_source(self, new_source: SourceType) -> bool:
-        """Safely switch to new_source, resetting FPS stats and falling back on failure."""
+        """Switch to new_source, resetting FPS stats and falling back on failure.
+
+        Blocking: opening a device or network stream can take seconds. Call
+        it from a worker thread, never from the web server's event loop.
+        """
         with self._cap_lock:
             previous_source = self._active_source
+            # Release first: many webcams cannot be opened twice at once.
             self._release_capture_locked()
 
             new_cap = self._open_capture(new_source)
@@ -236,6 +271,22 @@ class VideoStream(threading.Thread):
                     return True
         return False
 
+    @staticmethod
+    def _new_capture(source: SourceType, backend: Optional[int]) -> cv2.VideoCapture:
+        if isinstance(source, str):
+            # Network streams and files: bound how long open/read may block.
+            try:
+                params = [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, NETWORK_TIMEOUT_MS,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, NETWORK_TIMEOUT_MS,
+                ]
+                return cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+            except (AttributeError, TypeError, cv2.error):
+                return cv2.VideoCapture(source)
+        if backend is not None:
+            return cv2.VideoCapture(source, backend)
+        return cv2.VideoCapture(source)
+
     def _open_capture(self, source: SourceType) -> Optional[cv2.VideoCapture]:
         """Open and configure a cv2.VideoCapture for the given source."""
         backends: List[Optional[int]] = [None]
@@ -245,11 +296,7 @@ class VideoStream(threading.Thread):
             backends = [cv2.CAP_DSHOW, None]
 
         for backend in backends:
-            cap = (
-                cv2.VideoCapture(source, backend)
-                if backend is not None
-                else cv2.VideoCapture(source)
-            )
+            cap = self._new_capture(source, backend)
             if not cap.isOpened():
                 cap.release()
                 continue
@@ -316,7 +363,7 @@ def _draw_overlay(
     return frame
 
 
-if __name__ == "__main__":
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
     window_name = "Basira-Net | 720p Camera Feed"
@@ -355,3 +402,7 @@ if __name__ == "__main__":
     finally:
         stream.stop()
         cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

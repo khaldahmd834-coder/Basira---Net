@@ -5,13 +5,25 @@ Modular, offline-first spatial perception, polar radar, and acoustic guidance pr
 ## Overview
 Basira-Net focuses on general object and obstacle awareness—mapping detected targets into spatial sectors (`LEFT`, `CENTER`, `RIGHT`), estimating distance and approach behavior, rendering a live polar radar, and delivering audio guidance without requiring cloud inference for every frame. Offline VIP/faculty face recognition is included as an optional, distance-gated layer on top of `person` tracks.
 
-## Core Modules
-- `camera_stream.py` — Thread-safe video capture with live source switching (`0` / `1` / custom)
-- `spatial_engine.py` — Object detection, tracking, monocular depth estimation, sector mapping, and `describe_scene()`
-- `audio_guidance.py` — Priority-queued sonar cues and cooldown-throttled English speech alerts
-- `face_engine.py` — Optional offline face embeddings registry (`known_faces/` + cached `.npz` index)
-- `sectors.py` — The single left / center / right rule shared by the engine, the voice alerts and the dashboard
-- `app.py` & `dashboard.html` — WebSocket telemetry server and Mission-Control UI (`Camera`, `Depth`, `Split`, polar radar)
+## Layout
+```
+app.py                 start the server (python app.py --help)
+face_engine.py         rebuild the face cache (python face_engine.py --rebuild)
+basira/                the application package
+  rules.py             sector / threat / priority / wording rules (single source of truth)
+  camera_stream.py     threaded capture, hot-swap, frame sequence numbers
+  spatial_engine.py    YOLO tracking, depth, distance, velocity, scene summary
+  face_engine.py       optional offline face registry + background FaceWorker
+  audio_guidance.py    sonar pings and English speech with a stale-proof queue
+  pipeline.py          MissionControl: startup, frame loop, health, telemetry
+  commands.py          validation of every dashboard command
+  server.py            FastAPI app: dashboard, video, WebSocket, security
+  paths.py             project-anchored paths and offline mode
+web/                   dashboard (plain HTML/CSS/JS modules, no build, no CDN)
+scripts/prefetch_models.py   download all models once for offline use
+tests/                 automated tests (no webcam or AI libraries needed)
+docs/ENGINEERING_REPORT.md   architecture, audit ledger, demo runbook
+```
 
 ## Install
 Python 3.10 or newer.
@@ -20,55 +32,63 @@ Python 3.10 or newer.
 python -m venv .venv
 .venv\Scripts\activate          # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
+pip install -r requirements-faces.txt   # optional face recognition (see the file for the Windows note)
 ```
 
-Optional face recognition (see `requirements-faces.txt` for the Windows build-tools note):
-
+## Prepare for offline use (once, with internet)
 ```bash
-pip install -r requirements-faces.txt
+python scripts/prefetch_models.py          # downloads YOLO, depth and face models into models/
+python scripts/prefetch_models.py --check  # confirms everything is present
 ```
-
-## First run needs internet (once)
-Everything runs offline **after** the models have been downloaded once:
-
-- `yolov8n.pt` (object detection) is saved next to the code.
-- `Depth-Anything-V2-Small` (depth) goes to the Hugging Face cache.
-- `buffalo_l` (faces, only if installed) goes to `~/.insightface`.
-
-Start the app once with internet before the exhibition, wait until the log shows
-the models loaded, and it will work without internet from then on.
+Everything lands in the project's `models/` folder, so the whole folder can be
+copied to the exhibition laptop.
 
 ## Run
 ```bash
-python app.py
+python app.py              # cameras 0 then 1, http://127.0.0.1:8000
+python app.py --offline    # never touch the network (use at the booth)
+python app.py --camera 1   # try a different camera first
 ```
-Then open <http://127.0.0.1:8000>. The app starts even without a camera; the
-feed then shows **NO CAMERA SIGNAL** and a camera can be picked from the top bar
-(`Laptop (0)`, `Phone/Ext (1)`, or a custom index / stream URL).
+The page opens immediately. The live video appears as soon as the camera
+opens, with a "Loading AI models" banner until guidance is ready. With no
+camera the feed shows **NO CAMERA SIGNAL** and a camera can be chosen from the
+page. The chips at the top show exactly what is working (camera, models,
+detector, depth, faces, speech, sonar).
 
-Standalone tools:
-- `python camera_stream.py` — camera preview only (`S` switch camera, `Q` quit)
-- `python spatial_engine.py` — detection + depth window (`D` depth, `S` camera, `Q` quit)
-- `python audio_guidance.py` — plays three simulated alerts
+Keyboard: `1` `2` `3` camera / depth / split view, `D` describe scene, `M` mute.
 
-Audio: the sonar pings use `winsound`, so they play on Windows only; speech
-(`pyttsx3`) works on every platform with a system voice installed.
+Standalone tools (moved into the package):
+- `python -m basira.camera_stream` — camera preview only
+- `python -m basira.spatial_engine` — detection + depth window
+- `python -m basira.audio_guidance` — plays three simulated alerts
+
+Audio: sonar pings use `winsound`, so they play on Windows only; speech
+(`pyttsx3`) needs an installed system voice.
 
 ## Local VIP Face Cache (Optional)
-1. Place reference photos under `known_faces/<person_key>/` and add optional titles in `known_faces/roles.json`, for example:
+1. Place reference photos under `known_faces/<person_key>/` and add optional titles in `known_faces/roles.json`:
    ```json
    { "dr_ahmed": { "name": "Ahmed Ali", "role": "Dr." } }
    ```
-2. Build or refresh the local cache manually before a demo (new photos are not picked up until you do):
+2. The cache is rebuilt automatically when the photos change. To rebuild by hand:
    ```bash
    python face_engine.py --rebuild
    ```
-`known_faces/` and the cache are looked up in the project folder, wherever the app is started from.
-Names written in Arabic show in full on the dashboard; the video overlay (which can only draw Latin letters) shows them as `person (known)`.
+`known_faces/`, `data/` and `models/` are excluded from Git.
 
-## Security note
-The server listens on `127.0.0.1` only. The live WebSocket accepts connections
-only from the dashboard page itself, so other websites open in the same browser
-cannot read the data or control the camera.
+## Tests
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+The tests use fake cameras and models; they do not prove camera, model or
+speech behaviour on real hardware (see the runbook in docs/ENGINEERING_REPORT.md).
 
-See [CHANGES.md](CHANGES.md) for the list of fixes made after the code review.
+## Security
+The server listens on `127.0.0.1` only. It accepts only the Host names
+`127.0.0.1` and `localhost`, and control requests only from the dashboard page
+itself, so other websites cannot read the data or control the camera (including
+via DNS rebinding). To show the dashboard on another device, see
+`python app.py --help` (`--host 0.0.0.0 --allow-host <this-PC-IP>`).
+
+See [CHANGES.md](CHANGES.md) for the change history.

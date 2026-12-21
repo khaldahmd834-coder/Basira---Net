@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Basira-Net · بصيرة Mission Control</title>
+  <!-- Everything is served by the local server: no CDN, works offline. -->
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script type="module" src="/static/js/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#guidance">Skip to guidance</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>Basira-Net <span class="brand-ar" lang="ar" dir="rtl">بصيرة</span></h1>
+        <p>Spatial &amp; acoustic navigation · FMCS, University of Gezira</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="connPill" class="pill" data-level="pending" role="status">
+        <span class="dot" aria-hidden="true"></span><span id="connText">Connecting</span>
+      </span>
+      <ul id="healthChips" class="chips" aria-label="System health"></ul>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel feed-panel" aria-labelledby="feedTitle">
+      <div class="panel-head">
+        <h2 id="feedTitle">Live feed</h2>
+        <div class="segmented" role="group" aria-label="View mode">
+          <button type="button" data-mode="camera" aria-pressed="true">Camera <kbd>1</kbd></button>
+          <button type="button" data-mode="depth" aria-pressed="false">Depth <kbd>2</kbd></button>
+          <button type="button" data-mode="split" aria-pressed="false">Split <kbd>3</kbd></button>
+        </div>
+      </div>
+
+      <div class="viewport">
+        <img id="feed" src="/video_feed" alt="Live camera feed with detected objects outlined">
+        <div id="feedOverlay" class="feed-overlay" hidden>
+          <p id="overlayTitle" class="overlay-title"></p>
+          <p id="overlayDetail" class="overlay-detail"></p>
+        </div>
+        <span id="sourceBadge" class="source-badge">No camera</span>
+      </div>
+
+      <div class="feed-foot">
+        <form id="sourceForm" class="source-form" aria-label="Camera source">
+          <span class="field-label" aria-hidden="true">Camera</span>
+          <button type="button" data-source="0" aria-pressed="false">Laptop (0)</button>
+          <button type="button" data-source="1" aria-pressed="false">Phone / Ext (1)</button>
+          <label class="visually-hidden" for="customSource">Camera index or stream URL</label>
+          <input id="customSource" placeholder="Index or stream URL" autocomplete="off" spellcheck="false" maxlength="512">
+          <button type="submit">Switch</button>
+        </form>
+        <dl class="metrics">
+          <div><dt>Inference</dt><dd id="mInf">–</dd></div>
+          <div><dt>Pipeline</dt><dd id="mFps">–</dd></div>
+          <div><dt>Camera</dt><dd id="mCam">–</dd></div>
+          <div><dt>Tracked</dt><dd id="mTracks">–</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <div class="side">
+      <section id="guidance" class="panel guidance-panel" aria-labelledby="guidanceTitle" tabindex="-1">
+        <div class="panel-head">
+          <h2 id="guidanceTitle">Guidance</h2>
+          <span id="pathStatus" class="status-badge" data-level="idle">STARTING</span>
+        </div>
+        <p id="alertText" class="alert-text" aria-live="polite">Connecting…</p>
+        <p id="sceneText" class="scene-text"></p>
+        <div class="sectors" role="group" aria-label="Objects per sector">
+          <div class="sector"><span>Left</span><strong id="secLeft">0</strong></div>
+          <div class="sector"><span>Center</span><strong id="secCenter">0</strong></div>
+          <div class="sector"><span>Right</span><strong id="secRight">0</strong></div>
+        </div>
+        <div class="actions">
+          <button type="button" id="btnDescribe" class="primary">Describe scene <kbd>D</kbd></button>
+          <button type="button" id="btnAudio" aria-pressed="true">Audio on <kbd>M</kbd></button>
+        </div>
+      </section>
+
+      <section class="panel radar-panel" aria-labelledby="radarTitle">
+        <div class="panel-head">
+          <h2 id="radarTitle">Polar radar</h2>
+          <span class="hint">−35° to +35° · 0–5 m</span>
+        </div>
+        <div class="radar-box">
+          <canvas id="radar" role="img" aria-label="Radar view of detected objects; the same objects are listed in the table below"></canvas>
+        </div>
+        <ul class="legend" aria-hidden="true">
+          <li><span class="swatch" data-threat="high"></span>Approaching / close ahead</li>
+          <li><span class="swatch" data-threat="near"></span>Very close at the side</li>
+          <li><span class="swatch" data-threat="low"></span>Clear</li>
+        </ul>
+      </section>
+
+      <section class="panel targets-panel" aria-labelledby="targetsTitle">
+        <div class="panel-head">
+          <h2 id="targetsTitle">Tracked objects</h2>
+          <span id="trackCount" class="hint">0</span>
+        </div>
+        <div class="table-wrap">
+          <table class="targets">
+            <thead>
+              <tr><th scope="col">ID</th><th scope="col">Object</th><th scope="col">Sector</th><th scope="col" class="num">Distance</th><th scope="col">Motion</th></tr>
+            </thead>
+            <tbody id="targetRows"></tbody>
+          </table>
+        </div>
+        <p id="targetsEmpty" class="empty">No objects in view.</p>
+      </section>
+
+      <section class="panel log-panel" aria-labelledby="logTitle">
+        <div class="panel-head"><h2 id="logTitle">Event log</h2></div>
+        <ol id="eventLog" class="event-log"></ol>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footbar">
+    <span>Keys: <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> view · <kbd>D</kbd> describe scene · <kbd>M</kbd> mute</span>
+    <span id="versionText"></span>
+  </footer>
+</body>
+</html>
